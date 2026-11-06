@@ -44,6 +44,16 @@ class UserController extends Controller
         return $this->success($authService->removeSession($request->input('session_id')));
     }
 
+    public function clientLogout(Request $request)
+    {
+        $token = $request->user()->currentAccessToken();
+        if ($token instanceof \Laravel\Sanctum\PersonalAccessToken) {
+            $token->delete();
+        }
+
+        return $this->success(true);
+    }
+
     public function checkLogin(Request $request)
     {
         $data = [
@@ -89,6 +99,7 @@ class UserController extends Controller
     {
         $user = User::where('id', $request->user()->id)
             ->select([
+                'id',
                 'email',
                 'transfer_enable',
                 'temporary_transfer_enable',
@@ -133,6 +144,7 @@ class UserController extends Controller
     {
         $user = User::where('id', $request->user()->id)
             ->select([
+                'id',
                 'plan_id',
                 'token',
                 'expired_at',

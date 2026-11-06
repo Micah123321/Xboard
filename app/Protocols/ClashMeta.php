@@ -853,8 +853,9 @@ class ClashMeta extends AbstractProtocol
             'transport' => strtoupper(data_get($protocol_settings, 'transport', 'TCP'))
         ];
 
-        // 如果配置了端口范围
-        if (isset($server['ports'])) {
+        // Android parsers require port and port-range to be mutually exclusive.
+        if (!blank($server['ports'] ?? null)) {
+            unset($array['port']);
             $array['port-range'] = $server['ports'];
         }
 
