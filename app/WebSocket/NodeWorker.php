@@ -396,12 +396,40 @@ class NodeWorker
                 return;
             }
 
-            $sent = NodeRegistry::send((int) $nodeId, $event, $data);
-            if ($sent) {
-                Log::debug("[WS] Pushed {$event} to node#{$nodeId}");
-            }
+            self::pushToNode((int) $nodeId, $event, $data);
         });
 
         Log::info("[WS] Subscribed to Redis channel: {$channel}");
+    }
+
+    private static function pushToNode(int $nodeId, string $event, array $data): void
+    {
+        try {
+            if (NodeRegistry::send($nodeId, $event, $data)) {
+                Log::debug("[WS] Pushed {$event} to node#{$nodeId}");
+                return;
+            }
+        } catch (\Throwable $e) {
+            Log::warning("[WS] Push to node#{$nodeId} failed: {$e->getMessage()}");
+        }
+
+        if ($event !== 'sync.user.delta' || ($data['action'] ?? null) !== 'remove') {
+            return;
+        }
+
+        $userIds = array_values(array_unique(array_filter(array_map(
+            fn ($user) => (int) data_get($user, 'id', 0),
+            $data['users'] ?? []
+        ), fn ($id) => $id > 0)));
+        if (!$userIds) {
+            return;
+        }
+
+        // Redis publication can succeed just before the node socket disconnects.
+        try {
+            Redis::sadd(\App\Console\Commands\CheckTrafficExceeded::PENDING_KEY, ...$userIds);
+        } catch (\Throwable $e) {
+            Log::warning("[WS] Could not queue quota recheck for node#{$nodeId}: {$e->getMessage()}");
+        }
     }
 }

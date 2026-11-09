@@ -84,8 +84,7 @@ class NodeRegistry
             'timestamp' => time(),
         ]);
 
-        $conn->send($payload);
-        return true;
+        return $conn->send($payload) !== false;
     }
 
     /**
