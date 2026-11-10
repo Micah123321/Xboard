@@ -11,6 +11,8 @@ use App\Models\Server;
 class Stash extends AbstractProtocol
 {
     private const ANYTLS_MIN_VERSION = '3.3.0';
+    private const MIERU_MIN_VERSION = '3.6.0';
+    private const MIERU_MAC_MIN_VERSION = '4.3.0';
 
     public $flags = ['stash'];
     public $allowedProtocols = [
@@ -21,6 +23,7 @@ class Stash extends AbstractProtocol
         Server::TYPE_TROJAN,
         Server::TYPE_TUIC,
         Server::TYPE_ANYTLS,
+        Server::TYPE_MIERU,
         Server::TYPE_SOCKS,
         Server::TYPE_HTTP,
     ];
@@ -88,6 +91,28 @@ class Stash extends AbstractProtocol
     const CUSTOM_CLASH_TEMPLATE_FILE = 'resources/rules/custom.clash.yaml';
     const DEFAULT_TEMPLATE_FILE = 'resources/rules/default.clash.yaml';
 
+    protected function filterServersByVersion()
+    {
+        $supportsMieru = $this->supportsMieru();
+
+        return array_values(array_filter(parent::filterServersByVersion(), fn ($server) =>
+            $server['type'] !== Server::TYPE_MIERU || $supportsMieru
+        ));
+    }
+
+    private function supportsMieru(): bool
+    {
+        $version = $this->clientVersion;
+        $userAgent = (string) $this->userAgent;
+        if (preg_match('/\bstash(?:[-_ ]?mac)?[\/\s]+v?(\d+(?:\.\d+){0,2})/i', $userAgent, $matches)) {
+            $version = $matches[1];
+        }
+        $minimum = preg_match('/stash[-_ ]?mac|macos|macintosh/i', $userAgent)
+            ? self::MIERU_MAC_MIN_VERSION : self::MIERU_MIN_VERSION;
+
+        return blank($version) || version_compare($version, $minimum, '>=');
+    }
+
     public function handle()
     {
         $servers = $this->servers;
@@ -137,6 +162,10 @@ class Stash extends AbstractProtocol
                     continue;
                 }
                 array_push($proxy, self::buildAnyTLS($item['password'], $item));
+                array_push($proxies, $item['name']);
+            }
+            if ($item['type'] === Server::TYPE_MIERU) {
+                array_push($proxy, self::buildMieru($item['password'], $item));
                 array_push($proxies, $item['name']);
             }
             if ($item['type'] === Server::TYPE_SOCKS) {
@@ -197,6 +226,31 @@ class Stash extends AbstractProtocol
         }
 
         return version_compare($clientVersion, $minimumVersion, '>=');
+    }
+
+    public static function buildMieru($password, $server): array
+    {
+        $settings = data_get($server, 'protocol_settings', []);
+        $proxy = [
+            'name' => $server['name'],
+            'type' => 'mieru',
+            'server' => $server['host'],
+            'username' => $password,
+            'password' => $password,
+            'transport' => strtolower(data_get($settings, 'transport', 'TCP')),
+        ];
+        $ports = trim((string) data_get($server, 'ports', ''));
+        if ($ports !== '') {
+            $proxy['port-range'] = $ports;
+        } else {
+            $proxy['port'] = (int) $server['port'];
+        }
+        $trafficPattern = trim((string) data_get($settings, 'traffic_pattern', ''));
+        if ($trafficPattern !== '') {
+            $proxy['traffic-pattern'] = $trafficPattern;
+        }
+
+        return $proxy;
     }
 
     public static function buildShadowsocks($uuid, $server)

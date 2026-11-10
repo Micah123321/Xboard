@@ -448,24 +448,7 @@ class Shadowrocket extends AbstractProtocol
 
     public static function buildMieru($password, $server)
     {
-        $protocol_settings = data_get($server, 'protocol_settings', []);
-        $name = rawurlencode($server['name']);
-        $credentials = rawurlencode($password);
-        $addr = Helper::wrapIPv6($server['host']);
-        $ports = trim((string) data_get($server, 'ports', ''));
-        // Mieru simple links carry port bindings in the query, not the authority.
-        $params = [
-            'profile' => $server['name'],
-            'port' => $ports !== '' ? $ports : $server['port'],
-            'protocol' => strtoupper(data_get($protocol_settings, 'transport', 'TCP')),
-        ];
-        $trafficPattern = trim((string) data_get($protocol_settings, 'traffic_pattern', ''));
-        if ($trafficPattern !== '') {
-            $params['traffic-pattern'] = $trafficPattern;
-        }
-        $query = http_build_query($params, '', '&', PHP_QUERY_RFC3986);
-
-        return "mierus://{$credentials}:{$credentials}@{$addr}?{$query}#{$name}\r\n";
+        return General::buildMieru($password, $server);
     }
 
     public static function buildSocks($password, $server)

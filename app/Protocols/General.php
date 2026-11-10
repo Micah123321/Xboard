@@ -21,6 +21,7 @@ class General extends AbstractProtocol
         Server::TYPE_SOCKS,
         Server::TYPE_TUIC,
         Server::TYPE_HTTP,
+        Server::TYPE_MIERU,
     ];
 
     protected $protocolRequirements = [
@@ -45,12 +46,35 @@ class General extends AbstractProtocol
                 Server::TYPE_SOCKS => self::buildSocks($item['password'], $item),
                 Server::TYPE_TUIC => self::buildTuic($item['password'], $item),
                 Server::TYPE_HTTP => self::buildHttp($item['password'], $item),
+                Server::TYPE_MIERU => self::buildMieru($item['password'], $item),
                 default => '',
             };
         }
         return response(base64_encode($uri))
             ->header('content-type', 'text/plain')
             ->header('subscription-userinfo', "upload={$user['u']}; download={$user['d']}; total={$user['transfer_enable']}; expire={$user['expired_at']}");
+    }
+
+    public static function buildMieru($password, $server)
+    {
+        $protocol_settings = data_get($server, 'protocol_settings', []);
+        $name = rawurlencode($server['name']);
+        $credentials = rawurlencode($password);
+        $addr = Helper::wrapIPv6($server['host']);
+        $ports = trim((string) data_get($server, 'ports', ''));
+        // Mieru simple links carry port bindings in the query, not the authority.
+        $params = [
+            'profile' => $server['name'],
+            'port' => $ports !== '' ? $ports : $server['port'],
+            'protocol' => strtoupper(data_get($protocol_settings, 'transport', 'TCP')),
+        ];
+        $trafficPattern = trim((string) data_get($protocol_settings, 'traffic_pattern', ''));
+        if ($trafficPattern !== '') {
+            $params['traffic-pattern'] = $trafficPattern;
+        }
+        $query = http_build_query($params, '', '&', PHP_QUERY_RFC3986);
+
+        return "mierus://{$credentials}:{$credentials}@{$addr}?{$query}#{$name}\r\n";
     }
 
     public static function buildShadowsocks($password, $server)

@@ -9,7 +9,7 @@ use Log;
 
 class SingBox extends AbstractProtocol
 {
-    public $flags = ['sing-box', 'hiddify', 'sfm'];
+    public $flags = ['sing-box', 'hiddify', 'sfm', 'sing-box-mieru', 'mbox'];
     public $allowedProtocols = [
         Server::TYPE_SHADOWSOCKS,
         Server::TYPE_TROJAN,
@@ -18,6 +18,7 @@ class SingBox extends AbstractProtocol
         Server::TYPE_HYSTERIA,
         Server::TYPE_TUIC,
         Server::TYPE_ANYTLS,
+        Server::TYPE_MIERU,
         Server::TYPE_SOCKS,
         Server::TYPE_HTTP,
     ];
@@ -109,6 +110,36 @@ class SingBox extends AbstractProtocol
         ]
     ];
 
+    protected function filterServersByVersion()
+    {
+        $servers = parent::filterServersByVersion();
+        if ($this->getMieruFormat() !== null) {
+            return $servers;
+        }
+
+        // Stock sing-box rejects an entire profile containing an unknown outbound type.
+        return array_values(array_filter($servers, fn ($server) => $server['type'] !== Server::TYPE_MIERU));
+    }
+
+    private function getMieruFormat(): ?string
+    {
+        if (in_array($this->clientName, ['sing-box-mieru', 'mbox'], true)) {
+            return 'mbox';
+        }
+        if ($this->clientName === 'hiddify') {
+            return 'hiddify';
+        }
+        $identity = strtolower((string) $this->userAgent);
+        if (preg_match('/(?:^|[^a-z0-9_-])(?:sing-box-mieru|mbox)(?=$|[^a-z0-9_-])/', $identity)) {
+            return 'mbox';
+        }
+        if (preg_match('/(?:^|[^a-z0-9_-])hiddify(?=$|[^a-z0-9_-])/', $identity)) {
+            return 'hiddify';
+        }
+
+        return null;
+    }
+
     public function handle()
     {
         $appName = admin_setting('app_name', 'XBoard');
@@ -168,6 +199,9 @@ class SingBox extends AbstractProtocol
             if ($item['type'] === Server::TYPE_ANYTLS) {
                 $anytlsConfig = $this->buildAnyTLS(data_get($item, 'password', $this->user['uuid']), $item);
                 $proxies[] = $anytlsConfig;
+            }
+            if ($item['type'] === Server::TYPE_MIERU) {
+                $proxies[] = $this->buildMieru($item['password'], $item);
             }
             if ($item['type'] === Server::TYPE_SOCKS) {
                 $socksConfig = $this->buildSocks(data_get($item, 'password', $this->user['uuid']), $item);
@@ -762,6 +796,42 @@ class SingBox extends AbstractProtocol
         $this->appendEch($array['tls'], data_get($protocol_settings, 'tls.ech'));
 
         return $array;
+    }
+
+    protected function buildMieru($password, $server): array
+    {
+        $settings = data_get($server, 'protocol_settings', []);
+        $outbound = [
+            'type' => 'mieru',
+            'tag' => $server['name'],
+            'server' => $server['host'],
+            'username' => $password,
+            'password' => $password,
+        ];
+        $transport = strtoupper(data_get($settings, 'transport', 'TCP'));
+        $ports = trim((string) data_get($server, 'ports', ''));
+        if ($this->getMieruFormat() === 'hiddify') {
+            $binding = ['protocol' => $transport];
+            if ($ports !== '') {
+                $binding['portRange'] = $ports;
+            } else {
+                $binding['port'] = (int) $server['port'];
+            }
+            $outbound['portBindings'] = [$binding];
+        } else {
+            $outbound['transport'] = $transport;
+            if ($ports !== '') {
+                $outbound['server_ports'] = [$ports];
+            } else {
+                $outbound['server_port'] = (int) $server['port'];
+            }
+            $trafficPattern = trim((string) data_get($settings, 'traffic_pattern', ''));
+            if ($trafficPattern !== '') {
+                $outbound['traffic_pattern'] = $trafficPattern;
+            }
+        }
+
+        return $outbound;
     }
 
     protected function buildSocks($password, $server): array
