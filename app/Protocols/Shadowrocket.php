@@ -17,6 +17,7 @@ class Shadowrocket extends AbstractProtocol
         Server::TYPE_HYSTERIA,
         Server::TYPE_TUIC,
         Server::TYPE_ANYTLS,
+        Server::TYPE_MIERU,
         Server::TYPE_SOCKS,
     ];
 
@@ -62,6 +63,9 @@ class Shadowrocket extends AbstractProtocol
             }
             if ($item['type'] === Server::TYPE_ANYTLS) {
                 $uri .= self::buildAnyTLS($item['password'], $item);
+            }
+            if ($item['type'] === Server::TYPE_MIERU) {
+                $uri .= self::buildMieru($item['password'], $item);
             }
             if ($item['type'] === Server::TYPE_SOCKS) {
                 $uri .= self::buildSocks($item['password'], $item);
@@ -440,6 +444,28 @@ class Shadowrocket extends AbstractProtocol
         $uri = "anytls://{$password}@{$addr}:{$server['port']}?{$query}#{$name}";
         $uri .= "\r\n";
         return $uri;
+    }
+
+    public static function buildMieru($password, $server)
+    {
+        $protocol_settings = data_get($server, 'protocol_settings', []);
+        $name = rawurlencode($server['name']);
+        $credentials = rawurlencode($password);
+        $addr = Helper::wrapIPv6($server['host']);
+        $ports = trim((string) data_get($server, 'ports', ''));
+        // Mieru simple links carry port bindings in the query, not the authority.
+        $params = [
+            'profile' => $server['name'],
+            'port' => $ports !== '' ? $ports : $server['port'],
+            'protocol' => strtoupper(data_get($protocol_settings, 'transport', 'TCP')),
+        ];
+        $trafficPattern = trim((string) data_get($protocol_settings, 'traffic_pattern', ''));
+        if ($trafficPattern !== '') {
+            $params['traffic-pattern'] = $trafficPattern;
+        }
+        $query = http_build_query($params, '', '&', PHP_QUERY_RFC3986);
+
+        return "mierus://{$credentials}:{$credentials}@{$addr}?{$query}#{$name}\r\n";
     }
 
     public static function buildSocks($password, $server)
