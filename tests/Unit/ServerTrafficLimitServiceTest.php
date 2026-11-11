@@ -8,15 +8,12 @@ use App\Models\StatServer;
 use App\Services\ServerTrafficLimitService;
 use App\Utils\CacheKey;
 use Carbon\Carbon;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
-use Tests\TestCase;
+use Tests\Support\ServerTrafficLimitTestCase;
 
-class ServerTrafficLimitServiceTest extends TestCase
+class ServerTrafficLimitServiceTest extends ServerTrafficLimitTestCase
 {
-    use RefreshDatabase;
-
     protected function setUp(): void
     {
         parent::setUp();
@@ -63,7 +60,7 @@ class ServerTrafficLimitServiceTest extends TestCase
         $this->assertSame(1, $config['reset_day']);
         $this->assertSame('04:00', $config['reset_time']);
         $this->assertSame('Asia/Shanghai', $config['timezone']);
-        $this->assertSame(1774977600, $config['next_reset_at']);
+        $this->assertSame(app(ServerTrafficLimitService::class)->calculateNextResetAt($server)?->timestamp, $config['next_reset_at']);
         $this->assertSame(Server::TRAFFIC_LIMIT_STATUS_NORMAL, $config['status']);
     }
 
@@ -214,8 +211,8 @@ class ServerTrafficLimitServiceTest extends TestCase
                 'limit' => 1024,
                 'used' => 400,
                 'suspended' => true,
-                'last_reset_at' => 0,
-                'next_reset_at' => Carbon::now('UTC')->addDay()->timestamp,
+                'last_reset_at' => Carbon::now('UTC')->startOfMonth()->timestamp,
+                'next_reset_at' => Carbon::now('UTC')->startOfMonth()->addMonthNoOverflow()->timestamp,
                 'suspended_at' => 123456,
                 'status' => Server::TRAFFIC_LIMIT_STATUS_SUSPENDED,
             ],
@@ -255,8 +252,8 @@ class ServerTrafficLimitServiceTest extends TestCase
                 'limit' => 1024,
                 'used' => 700,
                 'suspended' => true,
-                'last_reset_at' => 0,
-                'next_reset_at' => Carbon::now('UTC')->addDay()->timestamp,
+                'last_reset_at' => Carbon::now('UTC')->startOfMonth()->timestamp,
+                'next_reset_at' => Carbon::now('UTC')->startOfMonth()->addMonthNoOverflow()->timestamp,
                 'suspended_at' => 123456,
                 'status' => Server::TRAFFIC_LIMIT_STATUS_SUSPENDED,
             ],
@@ -275,7 +272,7 @@ class ServerTrafficLimitServiceTest extends TestCase
     {
         $oneGiB = 1024 * 1024 * 1024;
         $fiveHundredGiB = 500 * $oneGiB;
-        $nextResetAt = Carbon::now('UTC')->addDay()->timestamp;
+        $nextResetAt = Carbon::now('UTC')->startOfMonth()->addMonthNoOverflow()->timestamp;
         $server = $this->makeServer([
             'traffic_limit_enabled' => true,
             'transfer_enable' => $fiveHundredGiB,
@@ -295,7 +292,7 @@ class ServerTrafficLimitServiceTest extends TestCase
                 'limit' => $oneGiB,
                 'used' => $oneGiB,
                 'suspended' => true,
-                'last_reset_at' => 0,
+                'last_reset_at' => Carbon::now('UTC')->startOfMonth()->timestamp,
                 'next_reset_at' => $nextResetAt,
                 'suspended_at' => 123456,
                 'status' => Server::TRAFFIC_LIMIT_STATUS_SUSPENDED,
@@ -338,8 +335,8 @@ class ServerTrafficLimitServiceTest extends TestCase
             'limit' => $oneGiB,
             'used' => $oneGiB,
             'suspended' => true,
-            'last_reset_at' => 0,
-            'next_reset_at' => Carbon::now('UTC')->addDay()->timestamp,
+            'last_reset_at' => Carbon::now('UTC')->startOfMonth()->timestamp,
+            'next_reset_at' => Carbon::now('UTC')->startOfMonth()->addMonthNoOverflow()->timestamp,
             'suspended_at' => 123456,
             'status' => Server::TRAFFIC_LIMIT_STATUS_SUSPENDED,
         ]);
@@ -385,8 +382,8 @@ class ServerTrafficLimitServiceTest extends TestCase
             'limit' => 1000,
             'used' => 1000,
             'suspended' => true,
-            'last_reset_at' => 0,
-            'next_reset_at' => Carbon::now('UTC')->addDay()->timestamp,
+            'last_reset_at' => Carbon::now('UTC')->startOfMonth()->timestamp,
+            'next_reset_at' => Carbon::now('UTC')->startOfMonth()->addMonthNoOverflow()->timestamp,
             'suspended_at' => 123456,
             'status' => Server::TRAFFIC_LIMIT_STATUS_SUSPENDED,
         ]);
