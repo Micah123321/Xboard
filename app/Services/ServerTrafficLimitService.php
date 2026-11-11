@@ -8,6 +8,7 @@ use App\Utils\CacheKey;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 class ServerTrafficLimitService
@@ -40,6 +41,28 @@ class ServerTrafficLimitService
     public function buildSnapshotsForServers(Collection $servers, ?int $referenceTimestamp = null): array
     {
         $serversByScope = $servers->groupBy(fn (Server $server) => $this->trafficLimitScopeKey($server));
+        $serverIds = $servers->pluck('id')->filter(fn ($id) => (int) $id > 0)->all();
+        if ($serverIds !== []) {
+            $machineIds = $servers->pluck('machine_id')->filter(fn ($id) => (int) $id > 0)->unique()->all();
+            $hosts = $servers->filter(fn (Server $server) => (int) $server->machine_id <= 0)
+                ->map(fn (Server $server) => $this->normalizeHost($server->host))->filter(fn (string $host) => $host !== '')->unique()->values()->all();
+            // A filtered page must still include every node in each physical traffic scope.
+            $completeScopes = Server::query()->where(function ($query) use ($serverIds, $machineIds, $hosts) {
+                $query->whereIn('id', $serverIds);
+                if ($machineIds !== []) {
+                    $query->orWhereIn('machine_id', $machineIds);
+                }
+                if ($hosts !== []) {
+                    $query->orWhere(function ($hostQuery) use ($hosts) {
+                        $hostQuery->where(fn ($query) => $query->whereNull('machine_id')->orWhere('machine_id', '<=', 0))
+                            ->whereRaw('LOWER(TRIM(host)) IN (' . implode(',', array_fill(0, count($hosts), '?')) . ')', $hosts);
+                    });
+                }
+            })->get()->groupBy(fn (Server $server) => $this->trafficLimitScopeKey($server));
+            foreach ($serversByScope as $scopeKey => $scopeServers) {
+                $serversByScope->put($scopeKey, $completeScopes->get($scopeKey, $scopeServers));
+            }
+        }
         $snapshots = [];
         $cycleUsedCache = [];
 
@@ -47,15 +70,17 @@ class ServerTrafficLimitService
             $scopeKey = $this->trafficLimitScopeKey($server);
             $scopeServers = $serversByScope->get($scopeKey, collect([$server]));
 
-            if (!array_key_exists($scopeKey, $cycleUsedCache)) {
-                $cycleUsedCache[$scopeKey] = $this->currentCycleUsed($server, $scopeServers, $referenceTimestamp);
+            $cycleStartAt = $this->calculateCurrentCycleStartAt($server, $this->referenceTime($server, $referenceTimestamp));
+            $cycleKey = $scopeKey . ':' . ($cycleStartAt?->timestamp ?? 'disabled');
+            if (!array_key_exists($cycleKey, $cycleUsedCache)) {
+                $cycleUsedCache[$cycleKey] = $this->currentCycleUsed($server, $scopeServers, $referenceTimestamp);
             }
 
             $snapshots[(int) $server->id] = $this->buildTrafficLimitSnapshot(
                 $server,
                 $scopeServers,
                 $referenceTimestamp,
-                $cycleUsedCache[$scopeKey]
+                $cycleUsedCache[$cycleKey]
             );
         }
 
@@ -76,7 +101,7 @@ class ServerTrafficLimitService
         $limit = $enabled ? (int) $server->transfer_enable : 0;
         $trafficLimit = $server->getKey() ? $this->cachedTrafficLimitMetrics($server) : null;
         $used = $enabled ? $this->currentUsed($server, $trafficLimit, $scopeServers, $referenceTimestamp, $precomputedCycleUsed) : 0;
-        $reportedSuspension = $this->scopeReportedSuspension($server, $trafficLimit, $scopeServers, $limit);
+        $reportedSuspension = $this->scopeReportedSuspension($server, $trafficLimit, $scopeServers, $limit, $referenceTimestamp);
         $suspended = $enabled && $limit > 0 && (
             $used >= $limit
             || $reportedSuspension['suspended']
@@ -85,7 +110,7 @@ class ServerTrafficLimitService
         $cycleStartAt = $enabled ? $this->calculateCurrentCycleStartAt($server, $reference) : null;
         $cycleStartTimestamp = $cycleStartAt ? $cycleStartAt->timestamp : 0;
         $nextResetAt = $enabled
-            ? ($server->traffic_limit_next_reset_at ?: $this->calculateNextResetAt($server, $reference)?->timestamp)
+            ? $this->calculateNextResetAt($server, $reference)?->timestamp
             : 0;
         $lastResetAt = max(
             (int) ($server->traffic_limit_last_reset_at ?? 0),
@@ -157,6 +182,61 @@ class ServerTrafficLimitService
         if ($notifyNode) {
             NodeSyncService::notifyFullSync((int) $server->id);
         }
+    }
+
+    /**
+     * Rebase a shared limiter from billing records without clearing traffic history.
+     */
+    public function reconcileServerUsage(Server $server, bool $notifyNode = true, bool $dryRun = false): array
+    {
+        $scopeServers = $this->resolveTrafficLimitScopeServers($server);
+        $scopeIds = $scopeServers->pluck('id')->filter(fn ($id) => (int) $id > 0)->all();
+        $referenceTimestamp = Carbon::now()->timestamp;
+        $updatedServers = collect();
+
+        $result = DB::transaction(function () use ($scopeIds, $referenceTimestamp, $dryRun, &$updatedServers): array {
+            $scopeServers = Server::query()->whereIn('id', $scopeIds)->orderBy('id')->lockForUpdate()->get();
+            $rows = [];
+            foreach ($scopeServers as $scopeServer) {
+                if (!$this->isEnabled($scopeServer)) {
+                    continue;
+                }
+
+                $snapshot = $this->buildTrafficLimitSnapshot($scopeServer, $scopeServers, $referenceTimestamp);
+                $used = $this->currentCycleUsed($scopeServer, $scopeServers, $referenceTimestamp) ?? 0;
+                $suspended = $this->isSuspendedByUsage($scopeServer, $used);
+                $rows[] = [
+                    'server_id' => (int) $scopeServer->id,
+                    'previous_used' => (int) $snapshot['used'],
+                    'used' => $used,
+                    'last_reset_at' => $referenceTimestamp,
+                    'next_reset_at' => (int) $snapshot['next_reset_at'],
+                    'timezone' => $this->normalizeTimezone($scopeServer->traffic_limit_timezone),
+                ];
+                if ($dryRun) {
+                    continue;
+                }
+
+                // Advance the reset identity so mi-node replaces a poisoned same-cycle value.
+                $scopeServer->forceFill([
+                    'traffic_limit_last_reset_at' => $referenceTimestamp,
+                    'traffic_limit_next_reset_at' => (int) $snapshot['next_reset_at'],
+                    'traffic_limit_status' => $suspended ? Server::TRAFFIC_LIMIT_STATUS_SUSPENDED : Server::TRAFFIC_LIMIT_STATUS_NORMAL,
+                    'traffic_limit_suspended_at' => $suspended ? $referenceTimestamp : null,
+                ])->saveQuietly();
+                $updatedServers->push($scopeServer);
+            }
+            return $rows;
+        });
+
+        foreach ($updatedServers as $updatedServer) {
+            $this->syncCachedRuntimeMetrics($updatedServer);
+            if ($notifyNode) {
+                NodeSyncService::notifyFullSync((int) $updatedServer->id);
+            }
+        }
+
+        return $result;
     }
 
     /**
@@ -284,22 +364,27 @@ class ServerTrafficLimitService
             return [];
         }
 
-        $snapshot = $this->runtimeSnapshot($server, $trafficLimit);
-        $suspended = (bool) $snapshot['suspended'];
-        $server->forceFill([
-            'traffic_limit_status' => $suspended
-                ? Server::TRAFFIC_LIMIT_STATUS_SUSPENDED
-                : Server::TRAFFIC_LIMIT_STATUS_NORMAL,
-            'traffic_limit_last_reset_at' => $this->nullableTimestamp($snapshot['last_reset_at']),
-            'traffic_limit_next_reset_at' => $this->nullableTimestamp($snapshot['next_reset_at']),
-            'traffic_limit_suspended_at' => $this->nullableTimestamp($snapshot['suspended_at']),
-        ]);
+        $snapshot = DB::transaction(function () use ($server, $trafficLimit): array {
+            // A report may have loaded its node before a concurrent reset or reconciliation.
+            $currentServer = Server::query()->lockForUpdate()->findOrFail($server->getKey());
+            $snapshot = $this->runtimeSnapshot($currentServer, $trafficLimit);
+            $suspended = (bool) $snapshot['suspended'];
+            $currentServer->forceFill([
+                'traffic_limit_status' => $suspended
+                    ? Server::TRAFFIC_LIMIT_STATUS_SUSPENDED
+                    : Server::TRAFFIC_LIMIT_STATUS_NORMAL,
+                'traffic_limit_last_reset_at' => $this->nullableTimestamp($snapshot['last_reset_at']),
+                'traffic_limit_next_reset_at' => $this->nullableTimestamp($snapshot['next_reset_at']),
+                'traffic_limit_suspended_at' => $this->nullableTimestamp($snapshot['suspended_at']),
+            ]);
+            if ($currentServer->isDirty()) {
+                $currentServer->saveQuietly();
+            }
+            $server->setRawAttributes($currentServer->getAttributes(), true);
+            return $snapshot;
+        });
 
-        if ($server->isDirty()) {
-            $server->saveQuietly();
-        }
-
-        $this->releaseLegacyParentHiddenChildren($server->refresh());
+        $this->releaseLegacyParentHiddenChildren($server);
 
         return $snapshot;
     }
@@ -360,7 +445,7 @@ class ServerTrafficLimitService
         $scopeServers = $this->resolveTrafficLimitScopeServers($server, $scopeServers);
         $cycleUsed = $precomputedCycleUsed ?? $this->currentCycleUsed($server, $scopeServers, $referenceTimestamp);
         $panelUsed = $this->panelUsed($scopeServers);
-        $reportedUsed = $this->scopeReportedUsed($server, $trafficLimit, $scopeServers);
+        $reportedUsed = $this->scopeReportedUsed($server, $trafficLimit, $scopeServers, $referenceTimestamp);
 
         return max($cycleUsed ?? $panelUsed, $reportedUsed);
     }
@@ -374,8 +459,8 @@ class ServerTrafficLimitService
         $snapshotCurrent = $this->isRuntimeSnapshotCurrent($server, $trafficLimit);
         $reportedSuspended = $snapshotCurrent && (bool) ($trafficLimit['suspended'] ?? false);
         $sameLimitSnapshot = $reportedLimit === 0 || $reportedLimit === $limit;
-        $metricNextResetAt = (int) ($trafficLimit['next_reset_at'] ?? 0);
-        $serverNextResetAt = (int) ($server->traffic_limit_next_reset_at ?? 0);
+        $reference = $this->referenceTime($server);
+        $cycleStartAt = $this->calculateCurrentCycleStartAt($server, $reference)?->timestamp ?? 0;
         $suspended = $enabled && (
             $used >= $limit
             || ($reportedSuspended && $sameLimitSnapshot)
@@ -388,11 +473,10 @@ class ServerTrafficLimitService
             'suspended' => $suspended,
             'last_reset_at' => max(
                 (int) ($server->traffic_limit_last_reset_at ?? 0),
-                (int) ($trafficLimit['last_reset_at'] ?? 0)
+                $cycleStartAt,
+                $snapshotCurrent ? (int) ($trafficLimit['last_reset_at'] ?? 0) : 0
             ),
-            'next_reset_at' => $snapshotCurrent && $sameLimitSnapshot && $metricNextResetAt > 0
-                ? $metricNextResetAt
-                : $serverNextResetAt,
+            'next_reset_at' => $this->calculateNextResetAt($server, $reference)?->timestamp ?? 0,
             'suspended_at' => $suspended
                 ? (int) ($trafficLimit['suspended_at'] ?? $server->traffic_limit_suspended_at ?? time())
                 : 0,
@@ -430,13 +514,13 @@ class ServerTrafficLimitService
             : null;
     }
 
-    private function scopeReportedUsed(Server $server, ?array $trafficLimit, Collection $scopeServers): int
+    private function scopeReportedUsed(Server $server, ?array $trafficLimit, Collection $scopeServers, ?int $referenceTimestamp = null): int
     {
         $used = 0;
 
         foreach ($scopeServers as $scopeServer) {
             $scopeTrafficLimit = $this->scopeTrafficLimitMetrics($server, $trafficLimit, $scopeServer);
-            if (!is_array($scopeTrafficLimit) || !$this->isRuntimeSnapshotCurrent($scopeServer, $scopeTrafficLimit)) {
+            if (!is_array($scopeTrafficLimit) || !$this->isRuntimeSnapshotCurrent($server, $scopeTrafficLimit, $referenceTimestamp)) {
                 continue;
             }
 
@@ -450,11 +534,12 @@ class ServerTrafficLimitService
         Server $server,
         ?array $trafficLimit,
         Collection $scopeServers,
-        int $limit
+        int $limit,
+        ?int $referenceTimestamp = null
     ): array {
         foreach ($scopeServers as $scopeServer) {
             $scopeTrafficLimit = $this->scopeTrafficLimitMetrics($server, $trafficLimit, $scopeServer);
-            if (!is_array($scopeTrafficLimit) || !$this->isRuntimeSnapshotCurrent($scopeServer, $scopeTrafficLimit)) {
+            if (!is_array($scopeTrafficLimit) || !$this->isRuntimeSnapshotCurrent($server, $scopeTrafficLimit, $referenceTimestamp)) {
                 continue;
             }
 
@@ -490,13 +575,18 @@ class ServerTrafficLimitService
         return $this->cachedTrafficLimitMetrics($scopeServer);
     }
 
-    private function isRuntimeSnapshotCurrent(Server $server, array $trafficLimit): bool
+    private function isRuntimeSnapshotCurrent(Server $server, array $trafficLimit, ?int $referenceTimestamp = null): bool
     {
-        $serverLastResetAt = (int) ($server->traffic_limit_last_reset_at ?? 0);
+        $reference = $this->referenceTime($server, $referenceTimestamp);
+        $cycleStartAt = $this->calculateCurrentCycleStartAt($server, $reference)?->timestamp ?? 0;
+        $lastResetAt = max($cycleStartAt, (int) ($server->traffic_limit_last_reset_at ?? 0));
         $snapshotLastResetAt = (int) ($trafficLimit['last_reset_at'] ?? 0);
+        $snapshotNextResetAt = (int) ($trafficLimit['next_reset_at'] ?? 0);
+        $nextResetAt = $this->calculateNextResetAt($server, $reference)?->timestamp ?? 0;
 
-        return $serverLastResetAt <= 0
-            || ($snapshotLastResetAt > 0 && $snapshotLastResetAt >= $serverLastResetAt);
+        return $snapshotLastResetAt >= $lastResetAt
+            && $snapshotLastResetAt <= $reference->timestamp
+            && ($snapshotNextResetAt === 0 || $snapshotNextResetAt === $nextResetAt);
     }
 
     private function metricsCacheKey(Server $server): string
@@ -528,6 +618,7 @@ class ServerTrafficLimitService
         }
 
         return Server::query()
+            ->where(fn ($query) => $query->whereNull('machine_id')->orWhere('machine_id', '<=', 0))
             ->whereRaw('LOWER(TRIM(host)) = ?', [$host])
             ->get();
     }
@@ -554,9 +645,10 @@ class ServerTrafficLimitService
             return 0;
         }
 
-        // v2_stat_server is stored at day granularity, so include the reset day.
-        $startAt = $cycleStartAt->copy()->startOfDay()->timestamp;
-        $endAt = $reference->copy()->addDay()->startOfDay()->timestamp;
+        // Daily records use the panel timezone, including the bucket containing the reset.
+        $statisticsTimezone = config('app.timezone', 'UTC');
+        $startAt = $cycleStartAt->copy()->timezone($statisticsTimezone)->startOfDay()->timestamp;
+        $endAt = $reference->copy()->timezone($statisticsTimezone)->addDay()->startOfDay()->timestamp;
         $row = StatServer::query()
             ->selectRaw('COUNT(*) as records, COALESCE(SUM(u), 0) as upload, COALESCE(SUM(d), 0) as download')
             ->whereIn('server_id', $serverIds->all())
@@ -565,8 +657,9 @@ class ServerTrafficLimitService
             ->where('record_at', '<', $endAt)
             ->first();
 
+        // An empty billing cycle is zero usage, not a reason to reuse historical totals.
         if ((int) ($row->records ?? 0) <= 0) {
-            return null;
+            return 0;
         }
 
         return max(0, (int) ($row->upload ?? 0) + (int) ($row->download ?? 0));
