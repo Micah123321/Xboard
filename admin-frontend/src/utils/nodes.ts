@@ -299,14 +299,39 @@ export function getNodeIdLabel(node: AdminNodeItem): string {
   return node.parent_id ? `${node.id} → ${node.parent_id}` : String(node.id)
 }
 
-export function getNodeAddress(node: AdminNodeItem): { primary: string; secondary: string } {
-  const host = node.host || '--'
+function formatNodeEndpoint(host: unknown, port: unknown): string {
+  const normalizedHost = String(host ?? '').trim() || '--'
+  const normalizedPort = String(port ?? '--')
+  const displayHost = normalizedHost.includes(':') && !normalizedHost.startsWith('[')
+    ? `[${normalizedHost}]`
+    : normalizedHost
+
+  return displayHost + ':' + normalizedPort
+}
+
+function dedupeNodeEndpoints(primary: string, addresses: string[]): string[] {
+  const seen = new Set([primary.toLowerCase()])
+
+  return addresses.filter((address) => {
+    const key = address.toLowerCase()
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+export function getNodeAddress(node: AdminNodeItem): { primary: string; secondary: string; alternatives: string[] } {
   const publicPort = node.server_port ?? node.port ?? '--'
   const innerPort = node.port ?? node.server_port ?? '--'
+  const primary = formatNodeEndpoint(node.host, publicPort)
+  const alternatives = node.entry_points_enabled === true
+    ? dedupeNodeEndpoints(primary, (node.entry_points ?? []).map((entry) => formatNodeEndpoint(entry.host, entry.port)))
+    : []
 
   return {
-    primary: `${host}:${publicPort}`,
-    secondary: `内部端口 ${innerPort}`,
+    primary,
+    secondary: '内部端口 ' + innerPort,
+    alternatives,
   }
 }
 

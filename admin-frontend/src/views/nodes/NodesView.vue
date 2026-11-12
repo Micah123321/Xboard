@@ -1285,7 +1285,18 @@ watch(
           </template>
           <template #default="{ row }">
             <div class="stack-cell">
-              <strong>{{ getNodeAddress(row).primary }}</strong>
+              <div class="node-address-primary">
+                <strong>{{ getNodeAddress(row).primary }}</strong>
+                <ElTooltip v-if="getNodeAddress(row).alternatives.length > 0" placement="top" effect="light">
+                  <button type="button" class="node-address-hint" aria-label="查看其他入口地址">?</button>
+                  <template #content>
+                    <div class="node-address-tooltip">
+                      <strong class="node-address-tooltip__title">其他入口地址</strong>
+                      <span v-for="address in getNodeAddress(row).alternatives" :key="address" class="node-address-tooltip__item">{{ address }}</span>
+                    </div>
+                  </template>
+                </ElTooltip>
+              </div>
               <span>{{ getNodeAddress(row).secondary }}</span>
             </div>
           </template>
@@ -1588,6 +1599,42 @@ watch(
   gap: 6px;
 }
 
+.node-address-primary {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 6px;
+}
+
+.node-address-hint {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid rgba(0, 113, 227, 0.28);
+  border-radius: 50%;
+  background: #f5f9ff;
+  color: #0071e3;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: help;
+}
+
+.node-address-hint:hover,
+.node-address-hint:focus-visible {
+  border-color: #0071e3;
+  background: #eaf3ff;
+}
+
+.node-address-hint:focus-visible {
+  outline: 2px solid rgba(0, 113, 227, 0.28);
+  outline-offset: 2px;
+}
+
 .node-cell__main,
 .node-cell__sub,
 .online-cell__primary,
@@ -1699,6 +1746,23 @@ watch(
 .footer-hint {
   justify-content: flex-end;
   color: var(--xboard-text-muted);
+}
+
+:global(.node-address-tooltip) {
+  display: grid;
+  min-width: 180px;
+  gap: 6px;
+}
+
+:global(.node-address-tooltip__title) {
+  color: #1d1d1f;
+  font-size: 12px;
+}
+
+:global(.node-address-tooltip__item) {
+  color: rgba(0, 0, 0, 0.72);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: nowrap;
 }
 
 :global(.node-traffic-popover) {
