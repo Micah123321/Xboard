@@ -82,6 +82,7 @@ class ManageController extends Controller
             'keyword' => 'nullable|string|max:100',
             'type' => 'nullable|string|max:20',
             'group_id' => 'nullable|integer',
+            'subscription_label_id' => 'nullable|integer|min:0',
             'status' => 'nullable|in:online,offline',
             'visibility' => 'nullable|in:visible,hidden',
             'relation' => 'nullable|in:parent,child',
@@ -182,6 +183,11 @@ class ManageController extends Controller
         if (!empty($params['group_id'])) {
             // Reuse the existing scope which handles the JSON string/int type mismatch.
             $query->whereGroupId($params['group_id']);
+        }
+        if (isset($params['subscription_label_id'])) {
+            (int) $params['subscription_label_id'] === 0
+                ? $query->whereNull('subscription_label_id')
+                : $query->where('subscription_label_id', $params['subscription_label_id']);
         }
         if (!empty($params['visibility'])) {
             $query->where('show', $params['visibility'] === 'visible' ? 1 : 0);

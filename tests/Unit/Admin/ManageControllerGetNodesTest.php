@@ -5,6 +5,7 @@ namespace Tests\Unit\Admin;
 use App\Models\Server;
 use App\Models\ServerGroup;
 use App\Models\StatServer;
+use App\Models\SubscriptionLabel;
 use App\Models\User;
 use App\Support\Setting;
 use App\Utils\CacheKey;
@@ -538,6 +539,143 @@ class ManageControllerGetNodesTest extends TestCase
         $this->assertContains('node-in-both', $names);
         $this->assertNotContains('node-in-b-only', $names);
         $this->assertNotContains('node-no-group', $names);
+    }
+
+    public function test_get_nodes_paginated_filters_by_subscription_label_before_pagination(): void
+    {
+        $label = SubscriptionLabel::create(['name' => 'Selected Label', 'plan_ids' => []]);
+        $otherLabel = SubscriptionLabel::create(['name' => 'Other Label', 'plan_ids' => []]);
+        $this->makeServer(['subscription_label_id' => $otherLabel->id]);
+        $this->makeServer();
+        $matching = [];
+        for ($i = 0; $i < 3; $i++) {
+            $matching[] = $this->makeServer(['subscription_label_id' => $label->id])->id;
+        }
+
+        foreach ([1 => array_slice($matching, 0, 2), 2 => array_slice($matching, 2)] as $page => $expectedIds) {
+            $response = $this->getJson($this->url('/server/manage/getNodesPaginated') . '?' . http_build_query([
+                'subscription_label_id' => $label->id,
+                'current' => $page,
+                'page_size' => 2,
+            ]));
+            $response->assertOk();
+
+            $this->assertSame(3, $response->json('total'));
+            $this->assertSame(2, $response->json('last_page'));
+            $this->assertSame($expectedIds, array_column($response->json('data'), 'id'));
+        }
+    }
+
+    public function test_get_nodes_paginated_filters_unlabelled_nodes_before_pagination(): void
+    {
+        $label = SubscriptionLabel::create(['name' => 'Bound Label', 'plan_ids' => []]);
+        $this->makeServer(['subscription_label_id' => $label->id]);
+        $matching = [];
+        for ($i = 0; $i < 3; $i++) {
+            $matching[] = $this->makeServer(['subscription_label_id' => null])->id;
+        }
+
+        foreach ([1 => array_slice($matching, 0, 2), 2 => array_slice($matching, 2)] as $page => $expectedIds) {
+            $response = $this->getJson($this->url('/server/manage/getNodesPaginated') . '?' . http_build_query([
+                'subscription_label_id' => 0,
+                'current' => $page,
+                'page_size' => 2,
+            ]));
+            $response->assertOk();
+
+            $this->assertSame(3, $response->json('total'));
+            $this->assertSame(2, $response->json('last_page'));
+            $this->assertSame($expectedIds, array_column($response->json('data'), 'id'));
+            foreach ($response->json('data') as $node) {
+                $this->assertNull($node['subscription_label_id']);
+            }
+        }
+    }
+
+    public function test_get_nodes_paginated_does_not_filter_missing_or_null_subscription_label(): void
+    {
+        $label = SubscriptionLabel::create(['name' => 'Optional Label', 'plan_ids' => []]);
+        $labelled = $this->makeServer(['subscription_label_id' => $label->id]);
+        $unlabelled = $this->makeServer(['subscription_label_id' => null]);
+
+        foreach ([[], ['subscription_label_id' => null]] as $params) {
+            $response = $this->json('GET', $this->url('/server/manage/getNodesPaginated'), $params);
+            $response->assertOk();
+
+            $this->assertSame(2, $response->json('total'));
+            $this->assertSame([$labelled->id, $unlabelled->id], array_column($response->json('data'), 'id'));
+        }
+    }
+
+    public function test_get_nodes_paginated_combines_subscription_label_with_base_and_online_filters(): void
+    {
+        $label = SubscriptionLabel::create(['name' => 'Combined Label', 'plan_ids' => []]);
+        $otherLabel = SubscriptionLabel::create(['name' => 'Excluded Label', 'plan_ids' => []]);
+        $group = ServerGroup::create(['name' => 'Selected Group']);
+        $otherGroup = ServerGroup::create(['name' => 'Excluded Group']);
+
+        foreach ([$label->id, null] as $labelId) {
+            $attributes = [
+                'name' => 'combined-label-node',
+                'subscription_label_id' => $labelId,
+                'type' => Server::TYPE_VLESS,
+                'group_ids' => [$group->id],
+                'show' => true,
+            ];
+            $matching = [];
+            for ($i = 0; $i < 2; $i++) {
+                $server = $this->makeServer($attributes);
+                $this->putRuntimeCache($server, 'LAST_CHECK_AT', time());
+                $matching[] = $server->id;
+            }
+            $offline = $this->makeServer($attributes);
+            foreach ([
+                ['subscription_label_id' => $otherLabel->id],
+                ['type' => Server::TYPE_VMESS],
+                ['group_ids' => [$otherGroup->id]],
+                ['show' => false],
+                ['name' => 'excluded-keyword'],
+            ] as $overrides) {
+                $excluded = $this->makeServer(array_merge($attributes, $overrides));
+                $this->putRuntimeCache($excluded, 'LAST_CHECK_AT', time());
+            }
+
+            foreach (['' => 3, 'online' => 2] as $status => $total) {
+                $params = [
+                    'subscription_label_id' => $labelId ?? 0,
+                    'keyword' => 'combined-label',
+                    'type' => Server::TYPE_VLESS,
+                    'group_id' => $group->id,
+                    'visibility' => 'visible',
+                    'page_size' => 1,
+                ];
+                if ($status !== '') {
+                    $params['status'] = $status;
+                }
+                $expectedIds = $status === 'online' ? $matching : [...$matching, $offline->id];
+                foreach ($expectedIds as $index => $expectedId) {
+                    $params['current'] = $index + 1;
+                    $response = $this->getJson($this->url('/server/manage/getNodesPaginated') . '?' . http_build_query($params));
+                    $response->assertOk();
+
+                    $this->assertSame($total, $response->json('total'));
+                    $this->assertSame($total, $response->json('last_page'));
+                    $this->assertSame([$expectedId], array_column($response->json('data'), 'id'));
+                }
+            }
+        }
+    }
+
+    public function test_get_nodes_paginated_validates_subscription_label_id(): void
+    {
+        foreach ([-1, 1.5, 'invalid'] as $labelId) {
+            $response = $this->getJson($this->url('/server/manage/getNodesPaginated') . '?' . http_build_query([
+                'subscription_label_id' => $labelId,
+            ]));
+
+            $response->assertUnprocessable();
+            $response->assertJsonValidationErrors('subscription_label_id');
+        }
     }
 
     public function test_get_nodes_paginated_filters_by_relation(): void

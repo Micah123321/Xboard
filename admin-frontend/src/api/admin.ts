@@ -555,6 +555,7 @@ export function fetchNodesPaginated(params: {
   keyword?: string
   type?: string
   group_id?: string
+  subscription_label_id?: number
   status?: 'online' | 'offline'
   visibility?: string
   relation?: string

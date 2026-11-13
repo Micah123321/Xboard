@@ -117,6 +117,7 @@ const routes = ref<AdminNodeRouteItem[]>([])
 const keyword = ref('')
 const typeFilter = ref('all')
 const groupFilter = ref('all')
+const subscriptionLabelFilter = ref('all')
 const statusFilter = ref<NodeStatusFilter>('all')
 const visibilityFilter = ref<NodeVisibilityFilter>('all')
 const relationFilter = ref<NodeRelationFilter>('all')
@@ -147,11 +148,17 @@ const displayNodes = computed(() => nodes.value)
 
 const selectedNodes = computed(() => allNodes.value.filter((node) => selectedNodeIds.value.includes(node.id)))
 const typeOptions = computed(() => buildNodeTypeOptions(allNodes.value))
+const selectedSubscriptionLabelMissing = computed(() => (
+  subscriptionLabelFilter.value !== 'all'
+  && subscriptionLabelFilter.value !== 'none'
+  && !labels.value.some((label) => String(label.id) === subscriptionLabelFilter.value)
+))
 const hasSelectedNodes = computed(() => selectedNodeIds.value.length > 0)
 const hasActiveFilters = computed(() => (
   keyword.value !== ''
   || typeFilter.value !== 'all'
   || groupFilter.value !== 'all'
+  || subscriptionLabelFilter.value !== 'all'
   || statusFilter.value !== 'all'
   || visibilityFilter.value !== 'all'
   || relationFilter.value !== 'all'
@@ -420,6 +427,9 @@ async function loadNodeBoard(reloadAllNodes = false) {
     if (keyword.value) paginationParams.keyword = keyword.value
     if (typeFilter.value !== 'all') paginationParams.type = typeFilter.value
     if (groupFilter.value !== 'all') paginationParams.group_id = groupFilter.value
+    if (subscriptionLabelFilter.value !== 'all') {
+      paginationParams.subscription_label_id = subscriptionLabelFilter.value === 'none' ? 0 : Number(subscriptionLabelFilter.value)
+    }
     if (statusFilter.value !== 'all') paginationParams.status = statusFilter.value
     if (visibilityFilter.value !== 'all') paginationParams.visibility = visibilityFilter.value
     if (relationFilter.value !== 'all') paginationParams.relation = relationFilter.value
@@ -465,6 +475,7 @@ function handleReset() {
   keyword.value = ''
   typeFilter.value = 'all'
   groupFilter.value = 'all'
+  subscriptionLabelFilter.value = 'all'
   statusFilter.value = 'all'
   visibilityFilter.value = 'all'
   relationFilter.value = 'all'
@@ -830,7 +841,7 @@ watch(
 // Server-side filters and sort trigger a reload with the new scope applied before pagination.
 // Reset to page 1; if already on page 1 the currentPage watcher won't fire,
 // so reload explicitly.
-watch([keyword, typeFilter, groupFilter, statusFilter, visibilityFilter, relationFilter, gfwFilter, nodeSortState], () => {
+watch([keyword, typeFilter, groupFilter, subscriptionLabelFilter, statusFilter, visibilityFilter, relationFilter, gfwFilter, nodeSortState], () => {
   if (currentPage.value === 1) {
     void loadNodeBoard()
   } else {
@@ -950,6 +961,30 @@ watch(
             :key="group.id"
             :label="group.name"
             :value="String(group.id)"
+          />
+        </ElSelect>
+
+        <ElSelect
+          v-model="subscriptionLabelFilter"
+          class="toolbar-select"
+          placeholder="订阅标签"
+          aria-label="筛选订阅标签"
+          filterable
+          :loading="optionsLoading"
+        >
+          <ElOption label="全部订阅标签" value="all" />
+          <ElOption label="无标签" value="none" />
+          <ElOption
+            v-for="label in labels"
+            :key="label.id"
+            :label="label.name"
+            :value="String(label.id)"
+          />
+          <ElOption
+            v-if="selectedSubscriptionLabelMissing"
+            :value="subscriptionLabelFilter"
+            :label="'订阅标签 #' + subscriptionLabelFilter + (labelLoadError || optionsLoading ? '（信息待重试）' : '（已删除）')"
+            disabled
           />
         </ElSelect>
 
@@ -1536,7 +1571,7 @@ watch(
 
 .toolbar-filters {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 8px;
 }
 
@@ -1916,6 +1951,12 @@ watch(
   height: 100%;
   border-radius: inherit;
   background: #f97316;
+}
+
+@media (max-width: 1360px) {
+  .toolbar-filters {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 1180px) {
