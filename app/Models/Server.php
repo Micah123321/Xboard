@@ -38,6 +38,7 @@ use Illuminate\Database\Eloquent\Casts\Attribute;
  * @property boolean $parent_auto_hidden 是否由父节点自动状态联动隐藏
  * @property int|null $parent_auto_action_at 最近父节点自动联动显隐时间
  * @property boolean $traffic_limit_enabled 是否启用节点流量限额强制下线
+ * @property string|null $traffic_limit_accounting_mode 节点限额统计口径
  * @property int|null $traffic_limit_reset_day 节点流量每月重置日
  * @property string|null $traffic_limit_reset_time 节点流量重置时间
  * @property string|null $traffic_limit_timezone 节点流量重置时区
@@ -99,6 +100,8 @@ class Server extends Model
     public const STATUS_ONLINE = 2;
     public const TRAFFIC_LIMIT_STATUS_NORMAL = 'normal';
     public const TRAFFIC_LIMIT_STATUS_SUSPENDED = 'suspended';
+    public const TRAFFIC_LIMIT_ACCOUNTING_PROXY = 'proxy';
+    public const TRAFFIC_LIMIT_ACCOUNTING_BIDIRECTIONAL = 'bidirectional';
 
     public const CHECK_INTERVAL = 300; // 5 minutes in seconds
 
@@ -171,6 +174,7 @@ class Server extends Model
         'parent_auto_hidden' => 'boolean',
         'parent_auto_action_at' => 'integer',
         'traffic_limit_enabled' => 'boolean',
+        'traffic_limit_accounting_mode' => 'string',
         'traffic_limit_reset_day' => 'integer',
         'traffic_limit_last_reset_at' => 'integer',
         'traffic_limit_next_reset_at' => 'integer',

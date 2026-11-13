@@ -29,6 +29,7 @@ class ServerObserver
             'cert_config',
             'transfer_enable',
             'traffic_limit_enabled',
+            'traffic_limit_accounting_mode',
             'traffic_limit_reset_day',
             'traffic_limit_reset_time',
             'traffic_limit_timezone',

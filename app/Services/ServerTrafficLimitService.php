@@ -28,6 +28,7 @@ class ServerTrafficLimitService
             'reset_time' => $enabled ? $this->normalizeResetTime($server->traffic_limit_reset_time) : null,
             'timezone' => $enabled ? $this->normalizeTimezone($server->traffic_limit_timezone) : null,
             'current_used' => (int) $snapshot['used'],
+            'accounting_mode' => $snapshot['accounting_mode'],
             'last_reset_at' => (int) $snapshot['last_reset_at'],
             'next_reset_at' => (int) $snapshot['next_reset_at'],
             'suspended_at' => (int) $snapshot['suspended_at'],
@@ -121,6 +122,7 @@ class ServerTrafficLimitService
             'enabled' => $enabled,
             'limit' => $limit,
             'used' => $used,
+            'accounting_mode' => $this->accountingMode($server),
             'percent' => $limit > 0 ? min(100, (int) round(($used / $limit) * 100)) : 0,
             'suspended' => $suspended,
             'last_reset_at' => $enabled ? $lastResetAt : 0,
@@ -203,7 +205,7 @@ class ServerTrafficLimitService
                 }
 
                 $snapshot = $this->buildTrafficLimitSnapshot($scopeServer, $scopeServers, $referenceTimestamp);
-                $used = $this->currentCycleUsed($scopeServer, $scopeServers, $referenceTimestamp) ?? 0;
+                $used = $this->quotaBytes($scopeServer, $this->currentCycleUsed($scopeServer, $scopeServers, $referenceTimestamp) ?? 0);
                 $suspended = $this->isSuspendedByUsage($scopeServer, $used);
                 $rows[] = [
                     'server_id' => (int) $scopeServer->id,
@@ -447,7 +449,7 @@ class ServerTrafficLimitService
         $panelUsed = $this->panelUsed($scopeServers);
         $reportedUsed = $this->scopeReportedUsed($server, $trafficLimit, $scopeServers, $referenceTimestamp);
 
-        return max($cycleUsed ?? $panelUsed, $reportedUsed);
+        return max($this->quotaBytes($server, $cycleUsed ?? $panelUsed), $reportedUsed);
     }
 
     private function runtimeSnapshot(Server $server, array $trafficLimit): array
@@ -470,6 +472,7 @@ class ServerTrafficLimitService
             'enabled' => $enabled,
             'limit' => $limit,
             'used' => $used,
+            'accounting_mode' => $this->accountingMode($server),
             'suspended' => $suspended,
             'last_reset_at' => max(
                 (int) ($server->traffic_limit_last_reset_at ?? 0),
@@ -584,7 +587,9 @@ class ServerTrafficLimitService
         $snapshotNextResetAt = (int) ($trafficLimit['next_reset_at'] ?? 0);
         $nextResetAt = $this->calculateNextResetAt($server, $reference)?->timestamp ?? 0;
 
-        return $snapshotLastResetAt >= $lastResetAt
+        // A same-cycle report in the previous unit must not refill or suspend this quota.
+        return ($trafficLimit['accounting_mode'] ?? Server::TRAFFIC_LIMIT_ACCOUNTING_PROXY) === $this->accountingMode($server)
+            && $snapshotLastResetAt >= $lastResetAt
             && $snapshotLastResetAt <= $reference->timestamp
             && ($snapshotNextResetAt === 0 || $snapshotNextResetAt === $nextResetAt);
     }
@@ -663,6 +668,24 @@ class ServerTrafficLimitService
         }
 
         return max(0, (int) ($row->upload ?? 0) + (int) ($row->download ?? 0));
+    }
+
+    private function accountingMode(Server $server): string
+    {
+        return $server->traffic_limit_accounting_mode === Server::TRAFFIC_LIMIT_ACCOUNTING_BIDIRECTIONAL
+            ? Server::TRAFFIC_LIMIT_ACCOUNTING_BIDIRECTIONAL
+            : Server::TRAFFIC_LIMIT_ACCOUNTING_PROXY;
+    }
+
+    private function quotaBytes(Server $server, int $rawBytes): int
+    {
+        $rawBytes = max(0, $rawBytes);
+        if ($this->accountingMode($server) !== Server::TRAFFIC_LIMIT_ACCOUNTING_BIDIRECTIONAL) {
+            return $rawBytes;
+        }
+
+        // Estimate both forwarding legs without changing raw statistics or user billing.
+        return $rawBytes > intdiv(PHP_INT_MAX, 2) ? PHP_INT_MAX : $rawBytes * 2;
     }
 
     private function panelUsed(Collection $scopeServers): int

@@ -167,6 +167,7 @@ class ServerSave extends FormRequest
             'protocol_settings' => 'array',
             'transfer_enable' => 'nullable|integer|min:0',
             'traffic_limit_enabled' => 'nullable|boolean',
+            'traffic_limit_accounting_mode' => 'sometimes|required|string|in:proxy,bidirectional',
             'traffic_limit_reset_day' => 'nullable|integer|min:1|max:31',
             'traffic_limit_reset_time' => 'nullable|string|date_format:H:i',
             'traffic_limit_timezone' => 'nullable|string|max:64',
