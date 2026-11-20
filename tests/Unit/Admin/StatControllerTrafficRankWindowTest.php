@@ -300,6 +300,60 @@ class StatControllerTrafficRankWindowTest extends TestCase
         $this->assertSame(['upload' => 301, 'download' => 602, 'total' => 903], $this->invoke('queryLast24HoursTraffic', $now));
     }
 
+    public function test_modern_receipts_and_empty_windows_need_only_one_scan(): void
+    {
+        $now = 1795176000;
+        $connection = $this->db->getConnection();
+        $connection->enableQueryLog();
+        $this->assertSame(['upload' => 0, 'download' => 0, 'total' => 0], $this->invoke('queryLast24HoursTraffic', $now));
+        $this->assertCount(1, $connection->getQueryLog());
+        foreach ([[0, 0], [3, 5], [4294967296, 8589934592]] as [$upload, $download]) {
+            $connection->table('v2_traffic_report')->insert([
+                'received_at' => $now - 1,
+                'billing_snapshot' => json_encode(['raw_upload' => $upload, 'raw_download' => $download, 'users' => []]),
+            ]);
+        }
+        $connection->flushQueryLog();
+        $this->assertSame(['upload' => 4294967299, 'download' => 8589934597, 'total' => 12884901896], $this->invoke('queryLast24HoursTraffic', $now));
+        $this->assertCount(1, $connection->getQueryLog());
+    }
+
+    public function test_partial_raw_totals_fall_back_without_double_counting(): void
+    {
+        $now = 1795176000;
+        foreach ([['raw_upload' => 1000], ['raw_download' => 2000], [], ['raw_upload' => null, 'raw_download' => 2000], ['raw_upload' => 1000, 'raw_download' => null]] as $partial) {
+            $this->db->getConnection()->table('v2_traffic_report')->insert([
+                'received_at' => $now - 1,
+                'billing_snapshot' => json_encode($partial + ['users' => [1 => ['final_u' => 3, 'final_d' => 5]]]),
+            ]);
+        }
+        $this->db->getConnection()->table('v2_traffic_report')->insert([
+            'received_at' => $now - 1, 'billing_snapshot' => json_encode(['raw_upload' => 7, 'raw_download' => 11]),
+        ]);
+        $this->assertSame(['upload' => 22, 'download' => 36, 'total' => 58], $this->invoke('queryLast24HoursTraffic', $now));
+    }
+
+    public function test_legacy_pagination_keeps_equal_timestamps_and_out_of_order_ids(): void
+    {
+        $now = 1795176000;
+        $connection = $this->db->getConnection();
+        // IDs run against time order; each time group spans more than one batch.
+        for ($id = 1; $id <= 750; $id++) {
+            $connection->table('v2_traffic_report')->insert([
+                'received_at' => $now - ($id <= 500 ? 60 : 120),
+                'billing_snapshot' => json_encode(['users' => [1 => ['final_u' => $id, 'final_d' => 2 * $id]]]),
+            ]);
+        }
+        $connection->table('v2_traffic_report')->insert([
+            'received_at' => $now - 90,
+            'billing_snapshot' => json_encode(['raw_upload' => 7, 'raw_download' => 11]),
+        ]);
+        $connection->enableQueryLog();
+        $this->assertSame(['upload' => 281632, 'download' => 563261, 'total' => 844893], $this->invoke('queryLast24HoursTraffic', $now));
+        // Three full legacy batches, a final empty batch, and one aggregate query.
+        $this->assertCount(5, $connection->getQueryLog());
+    }
+
     public static function incompleteSnapshots(): array
     {
         return [

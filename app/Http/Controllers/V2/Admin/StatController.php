@@ -670,33 +670,53 @@ class StatController extends Controller
         if (in_array(DB::connection()->getDriverName(), ['mysql', 'mariadb', 'sqlite'], true)) {
             $uploadExpression = "CASE WHEN JSON_VALID(billing_snapshot) THEN JSON_EXTRACT(billing_snapshot, '$.raw_upload') ELSE NULL END";
             $downloadExpression = "CASE WHEN JSON_VALID(billing_snapshot) THEN JSON_EXTRACT(billing_snapshot, '$.raw_download') ELSE NULL END";
-            // New receipts aggregate in SQL; only older snapshots need decoding in PHP.
+            // Inspect legacy coverage in the same scan; modern receipts need no second JSON scan.
+            $hasTotals = "({$uploadExpression}) IS NOT NULL AND ({$downloadExpression}) IS NOT NULL";
             $totals = (clone $query)
-                ->whereRaw("({$uploadExpression}) IS NOT NULL AND ({$downloadExpression}) IS NOT NULL")
-                ->selectRaw("COALESCE(SUM({$uploadExpression}), 0) as upload, COALESCE(SUM({$downloadExpression}), 0) as download")
+                ->selectRaw("COALESCE(SUM(CASE WHEN ({$downloadExpression}) IS NOT NULL THEN {$uploadExpression} ELSE 0 END), 0) as upload")
+                ->selectRaw("COALESCE(SUM(CASE WHEN ({$uploadExpression}) IS NOT NULL THEN {$downloadExpression} ELSE 0 END), 0) as download")
+                ->selectRaw("COALESCE(SUM(CASE WHEN {$hasTotals} THEN 0 ELSE 1 END), 0) as legacy_count")
                 ->first();
             $upload = (int) $totals->upload;
             $download = (int) $totals->download;
+            if ((int) $totals->legacy_count === 0) {
+                return ['upload' => $upload, 'download' => $download, 'total' => $upload + $download];
+            }
             $query->whereRaw("(({$uploadExpression}) IS NULL OR ({$downloadExpression}) IS NULL)");
         }
-        $reports = $query->select(['id', 'billing_snapshot'])->lazyById(250);
-
-        foreach ($reports as $report) {
-            $snapshot = json_decode($report->billing_snapshot ?? '', true);
-            if (!is_array($snapshot) || !isset($snapshot['users']) || !is_array($snapshot['users'])) {
-                return null;
+        $lastReceivedAt = null;
+        $lastId = 0;
+        do {
+            $batchQuery = clone $query;
+            if ($lastReceivedAt !== null) {
+                // Follow the time-range index instead of rescanning the whole window by ID.
+                $batchQuery->where('received_at', '>=', $lastReceivedAt)
+                    ->where(function ($query) use ($lastReceivedAt, $lastId): void {
+                        $query->where('received_at', '>', $lastReceivedAt)->orWhere('id', '>', $lastId);
+                    });
             }
-            foreach ($snapshot['users'] as $traffic) {
-                if (!is_array($traffic)
-                    || !isset($traffic['final_u'], $traffic['final_d'])
-                    || !is_int($traffic['final_u']) || !is_int($traffic['final_d'])
-                    || $traffic['final_u'] < 0 || $traffic['final_d'] < 0) {
+            $reports = $batchQuery->select(['id', 'received_at', 'billing_snapshot'])
+                ->orderBy('received_at')->orderBy('id')->limit(250)->get();
+
+            foreach ($reports as $report) {
+                $snapshot = json_decode($report->billing_snapshot ?? '', true);
+                if (!is_array($snapshot) || !isset($snapshot['users']) || !is_array($snapshot['users'])) {
                     return null;
                 }
-                $upload += $traffic['final_u'];
-                $download += $traffic['final_d'];
+                foreach ($snapshot['users'] as $traffic) {
+                    if (!is_array($traffic)
+                        || !isset($traffic['final_u'], $traffic['final_d'])
+                        || !is_int($traffic['final_u']) || !is_int($traffic['final_d'])
+                        || $traffic['final_u'] < 0 || $traffic['final_d'] < 0) {
+                        return null;
+                    }
+                    $upload += $traffic['final_u'];
+                    $download += $traffic['final_d'];
+                }
+                $lastReceivedAt = (int) $report->received_at;
+                $lastId = (int) $report->id;
             }
-        }
+        } while ($reports->count() === 250);
 
         return ['upload' => $upload, 'download' => $download, 'total' => $upload + $download];
     }
@@ -844,17 +864,20 @@ class StatController extends Controller
             return 0;
         }
 
-        return $candidates
-            ->filter(function ($row): bool {
-                $previousStatus = DB::table('server_gfw_checks')
-                    ->where('server_id', (int) $row->server_id)
-                    ->where('id', '<', (int) $row->id)
-                    ->whereIn('status', ServerGfwCheck::FINAL_STATUSES)
-                    ->orderByDesc('id')
-                    ->value('status');
+        // Resolve predecessors in one database round trip, anchored to the captured latest IDs.
+        $previousStatus = DB::table('server_gfw_checks as previous_check')
+            ->select('previous_check.status')
+            ->whereColumn('previous_check.server_id', 'current_check.server_id')
+            ->whereColumn('previous_check.id', '<', 'current_check.id')
+            ->whereIn('previous_check.status', ServerGfwCheck::FINAL_STATUSES)
+            ->orderByDesc('previous_check.id')
+            ->limit(1);
 
-                return $previousStatus === ServerGfwCheck::STATUS_BLOCKED;
-            })
+        return DB::table('server_gfw_checks as current_check')
+            ->whereIn('current_check.id', $candidates->pluck('id')->all())
+            ->selectSub($previousStatus, 'previous_status')
+            ->get()
+            ->filter(static fn ($row): bool => $row->previous_status === ServerGfwCheck::STATUS_BLOCKED)
             ->count();
     }
 
