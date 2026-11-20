@@ -65,12 +65,18 @@ class StatController extends Controller
         $totalTraffic = StatServer::selectRaw('SUM(u) as upload, SUM(d) as download, SUM(u + d) as total')
             ->first();
 
+        $aiIncome = $this->queryAiTopupIncome([
+            'month' => [$monthStart, time()],
+            'day' => [$todayStart, time()],
+            'last_month' => [strtotime('-1 month', $monthStart), $monthStart],
+        ]);
+
         return [
             'data' => [
                 'month_income' => Order::where('created_at', '>=', strtotime(date('Y-m-1')))
                     ->where('created_at', '<', time())
                     ->whereNotIn('status', [0, 2])
-                    ->sum('total_amount'),
+                    ->sum('total_amount') + $aiIncome['month'],
                 'month_register_total' => User::where('created_at', '>=', strtotime(date('Y-m-1')))
                     ->where('created_at', '<', time())
                     ->count(),
@@ -85,11 +91,11 @@ class StatController extends Controller
                 'day_income' => Order::where('created_at', '>=', strtotime(date('Y-m-d')))
                     ->where('created_at', '<', time())
                     ->whereNotIn('status', [0, 2])
-                    ->sum('total_amount'),
+                    ->sum('total_amount') + $aiIncome['day'],
                 'last_month_income' => Order::where('created_at', '>=', strtotime('-1 month', strtotime(date('Y-m-1'))))
                     ->where('created_at', '<', strtotime(date('Y-m-1')))
                     ->whereNotIn('status', [0, 2])
-                    ->sum('total_amount'),
+                    ->sum('total_amount') + $aiIncome['last_month'],
                 'commission_month_payout' => CommissionLog::where('created_at', '>=', strtotime(date('Y-m-1')))
                     ->where('created_at', '<', time())
                     ->sum('get_amount'),
@@ -143,8 +149,11 @@ class StatController extends Controller
             $query->where('record_at', '<=', strtotime($request->input('end_date') . ' 23:59:59'));
         }
 
-        $statistics = $query->orderBy('record_at', 'DESC')
-            ->get();
+        $statistics = $this->mergeAiTopupDailyStatistics(
+            $query->orderBy('record_at', 'DESC')->get(),
+            $request->input('start_date') ? strtotime($request->input('start_date')) : null,
+            $request->input('end_date') ? strtotime($request->input('end_date') . ' +1 day') : null,
+        );
 
         $summary = [
             'paid_total' => 0,
@@ -496,14 +505,83 @@ class StatController extends Controller
             ])
             ->first();
 
+        $aiIncome = $this->queryAiTopupIncome([
+            'today' => [$todayStart, $now],
+            'yesterday' => [$yesterdayStart, $todayStart],
+            'current_month' => [$currentMonthStart, $now],
+            'last_month' => [$lastMonthStart, $currentMonthStart],
+            'two_months_ago' => [$twoMonthsAgoStart, $lastMonthStart],
+        ]);
+
         return [
-            'todayIncome' => (int) ($row->today_income ?? 0),
-            'yesterdayIncome' => (int) ($row->yesterday_income ?? 0),
-            'currentMonthIncome' => (int) ($row->current_month_income ?? 0),
-            'lastMonthIncome' => (int) ($row->last_month_income ?? 0),
-            'twoMonthsAgoIncome' => (int) ($row->two_months_ago_income ?? 0),
+            'todayIncome' => (int) ($row->today_income ?? 0) + $aiIncome['today'],
+            'yesterdayIncome' => (int) ($row->yesterday_income ?? 0) + $aiIncome['yesterday'],
+            'currentMonthIncome' => (int) ($row->current_month_income ?? 0) + $aiIncome['current_month'],
+            'lastMonthIncome' => (int) ($row->last_month_income ?? 0) + $aiIncome['last_month'],
+            'twoMonthsAgoIncome' => (int) ($row->two_months_ago_income ?? 0) + $aiIncome['two_months_ago'],
             'commissionPendingTotal' => $this->queryCommissionPendingOrderCount(),
         ];
+    }
+
+    /** @param array<string, array{int, int}> $windows */
+    private function queryAiTopupIncome(array $windows): array
+    {
+        $income = array_fill_keys(array_keys($windows), 0);
+        if (!DB::connection()->getSchemaBuilder()->hasTable('v2_ai_topup_orders')) {
+            return $income;
+        }
+
+        // Match the existing dashboard's creation-date and pre-fee amount basis.
+        $query = DB::table('v2_ai_topup_orders')->where('status', 'paid')
+            ->where('created_at', '>=', min(array_column($windows, 0)))
+            ->where('created_at', '<', max(array_column($windows, 1)));
+        foreach (array_values($windows) as $index => [$start, $end]) {
+            $query->selectRaw(
+                "COALESCE(SUM(CASE WHEN created_at >= ? AND created_at < ? THEN total_amount ELSE 0 END), 0) as income_{$index}",
+                [$start, $end],
+            );
+        }
+        $row = $query->first();
+        foreach (array_keys($windows) as $index => $key) {
+            $income[$key] = (int) ($row->{"income_{$index}"} ?? 0);
+        }
+        return $income;
+    }
+
+    private function mergeAiTopupDailyStatistics(Collection $statistics, ?int $start, ?int $end): Collection
+    {
+        if (!DB::connection()->getSchemaBuilder()->hasTable('v2_ai_topup_orders')) {
+            return $statistics;
+        }
+
+        // v2_stat stores subscription-only snapshots; merge at read time so old
+        // reports include top-ups without a backfill or double counting new reports.
+        $daily = $statistics->keyBy(fn ($stat) => date('Y-m-d', $stat->record_at));
+        $query = DB::table('v2_ai_topup_orders')->where('status', 'paid')->where('paid_at', '>', 0);
+        if ($start !== null) {
+            $query->where('paid_at', '>=', $start);
+        }
+        if ($end !== null) {
+            $query->where('paid_at', '<', $end);
+        }
+        // Bucket in PHP to use the same timezone as the subscription report,
+        // independent of the database server's timezone and SQL dialect.
+        foreach ($query->select('paid_at')->selectRaw('SUM(total_amount) as paid_total, COUNT(*) as paid_count')
+            ->groupBy('paid_at')->orderBy('paid_at')->cursor() as $payment) {
+            $date = date('Y-m-d', $payment->paid_at);
+            $stat = $daily->get($date) ?? new Stat([
+                'record_at' => strtotime($date),
+                'record_type' => 'd',
+                'paid_total' => 0,
+                'paid_count' => 0,
+                'commission_total' => 0,
+                'commission_count' => 0,
+            ]);
+            $stat->paid_total = (int) $stat->paid_total + (int) $payment->paid_total;
+            $stat->paid_count = (int) $stat->paid_count + (int) $payment->paid_count;
+            $daily->put($date, $stat);
+        }
+        return $daily->sortByDesc('record_at')->values();
     }
 
     private function queryCommissionPendingOrderCount(): int
