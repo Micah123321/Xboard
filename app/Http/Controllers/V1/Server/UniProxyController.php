@@ -5,6 +5,7 @@ namespace App\Http\Controllers\V1\Server;
 use App\Http\Controllers\Controller;
 use App\Services\DeviceStateService;
 use App\Services\ServerService;
+use App\Services\NodeUserResponseCache;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Http\JsonResponse;
@@ -27,15 +28,13 @@ class UniProxyController extends Controller
         $node = $this->getNodeInfo($request);
 
         ServerService::touchNode($node);
-
-        $response['users'] = ServerService::getAvailableUsers($node);
-
-        $eTag = sha1(json_encode($response));
-        if (str_contains($request->header('If-None-Match', ''), $eTag)) {
-            return response(null, 304);
-        }
-
-        return response($response)->header('ETag', "\"{$eTag}\"");
+        $payload = app(NodeUserResponseCache::class)->responseFor($node);
+        $response = response($payload['json'], 200, [
+            'Content-Type' => 'application/json',
+            'ETag' => $payload['etag'],
+        ]);
+        $response->isNotModified($request);
+        return $response;
     }
 
     public function push(Request $request)

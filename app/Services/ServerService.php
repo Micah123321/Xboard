@@ -74,8 +74,11 @@ class ServerService
 
         $servers = app(ServerBandwidthService::class)->filterAvailable($servers);
         $trafficLimitService = app(ServerTrafficLimitService::class);
+        $limitedServers = $servers->filter(fn (Server $server) =>
+            (bool) $server->traffic_limit_enabled && (int) $server->transfer_enable > 0);
+        $snapshots = $limitedServers->isEmpty() ? [] : $trafficLimitService->buildSnapshotsForServers($limitedServers);
         $servers = $servers
-            ->filter(function (Server $server) use ($trafficLimitService) {
+            ->filter(function (Server $server) use ($snapshots) {
                 if (!(bool) $server->traffic_limit_enabled || (int) $server->transfer_enable <= 0) {
                     return true;
                 }
@@ -84,7 +87,7 @@ class ServerService
                     return false;
                 }
 
-                return !($trafficLimitService->buildTrafficLimitSnapshot($server)['suspended'] ?? false);
+                return !($snapshots[(int) $server->id]['suspended'] ?? false);
             })
             ->values();
 
@@ -162,19 +165,19 @@ class ServerService
      * @param array $groupIds
      * @return Collection
      */
-    public static function getAvailableUsers(Server $node, bool $includeChildIdentities = true)
+    public static function getAvailableUsers(Server $node, bool $includeChildIdentities = true, ?int &$expiresAt = null)
     {
         $groupIds = $node->group_ids ?? [];
         if (empty($groupIds)) {
-            return $includeChildIdentities ? ChildNodeRateService::appendUsers($node, collect()) : collect();
+            return $includeChildIdentities ? ChildNodeRateService::appendUsers($node, collect(), $expiresAt) : collect();
         }
         $planIds = $node->effectivePlanIds();
-        $users = User::toBase()
+        $users = User::on($node->getConnectionName())->toBase()->useWritePdo()
             ->whereIn('group_id', $groupIds)
             ->when($planIds !== null, fn ($query) => $query->whereIn('plan_id', $planIds))
             ->whereRaw('u + d < transfer_enable')
             ->where(function ($query) {
-                $query->where('expired_at', '>=', time())
+                $query->where('expired_at', '>=', now()->timestamp)
                     ->orWhere('expired_at', NULL);
             })
             ->where('banned', 0)
@@ -182,9 +185,17 @@ class ServerService
                 'id',
                 'uuid',
                 'speed_limit',
-                'device_limit'
+                'device_limit',
+                'expired_at'
             ])
             ->get();
+        foreach ($users as $user) {
+            if ($expiresAt !== null && $user->expired_at !== null) {
+                // Existing authorization includes the expiration second itself.
+                $expiresAt = min($expiresAt, (int) $user->expired_at + 1);
+            }
+            unset($user->expired_at);
+        }
         $users = HookManager::filter('server.users.get', $users, $node);
         if ($node->type === Server::TYPE_SNELL) {
             return collect($users)->map(fn ($user) => [
@@ -194,7 +205,7 @@ class ServerService
                 'device_limit' => data_get($user, 'device_limit') ?? 0,
             ]);
         }
-        return $includeChildIdentities ? ChildNodeRateService::appendUsers($node, collect($users)) : collect($users);
+        return $includeChildIdentities ? ChildNodeRateService::appendUsers($node, collect($users), $expiresAt) : collect($users);
     }
 
     // 获取路由规则
@@ -241,10 +252,10 @@ class ServerService
      */
     public static function processAlive(int $nodeId, array $alive): void
     {
-        $service = app(DeviceStateService::class);
-        foreach ($alive as $uid => $ips) {
-            $service->setDevices((int) $uid, $nodeId, (array) $ips);
-        }
+        app(DeviceStateService::class)->setNodeDevices(
+            $nodeId,
+            array_map(static fn ($ips) => (array) $ips, $alive)
+        );
     }
 
     /**

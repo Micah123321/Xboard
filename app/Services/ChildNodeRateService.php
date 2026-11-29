@@ -79,21 +79,21 @@ class ChildNodeRateService
             . '-' . substr($hex, 16, 4) . '-' . substr($hex, 20);
     }
 
-    public static function appendUsers(Server $parent, Collection $users): Collection
+    public static function appendUsers(Server $parent, Collection $users, ?int &$expiresAt = null): Collection
     {
         if ($parent->parent_id || !self::supports($parent)) {
             return $users;
         }
-        $children = Server::where('parent_id', $parent->id)->where('child_rate_enabled', true)
+        $children = Server::on($parent->getConnectionName())->useWritePdo()->where('parent_id', $parent->id)->where('child_rate_enabled', true)
             ->where('enabled', true)->where('show', true)->where('type', $parent->type)
             ->where(function ($query): void {
                 $query->whereNull('transfer_enable')->orWhere('transfer_enable', 0)->orWhereRaw('u + d < transfer_enable');
-            })->with('subscriptionLabel')->get();
+            })->with(['subscriptionLabel' => fn ($query) => $query->useWritePdo()])->get();
         foreach ($children as $child) {
             if ($child->traffic_limit_status === Server::TRAFFIC_LIMIT_STATUS_SUSPENDED) {
                 continue;
             }
-            $users = $users->concat(self::identities($parent, $child, ServerService::getAvailableUsers($child, false)));
+            $users = $users->concat(self::identities($parent, $child, ServerService::getAvailableUsers($child, false, $expiresAt)));
         }
         return $users->values();
     }
@@ -103,14 +103,21 @@ class ChildNodeRateService
         if ($users->isEmpty()) {
             return collect();
         }
-        // Stable, persisted IDs keep in-flight reports valid after a user list refresh.
-        foreach ($users->chunk(500) as $chunk) {
-            DB::table('v2_server_child_identity')->insertOrIgnore($chunk->map(fn ($user) => [
-                'parent_id' => (int) $parent->id, 'child_id' => (int) $child->id, 'user_id' => (int) data_get($user, 'id'),
-            ])->all());
+        $identities = collect();
+        $query = fn () => $parent->getConnection()->table('v2_server_child_identity')->useWritePdo()
+            ->where('parent_id', $parent->id)->where('child_id', $child->id);
+        // The unique triple arbitrates concurrent inserts; always read the winning IDs.
+        foreach ($users->pluck('id')->unique()->chunk(300) as $chunk) {
+            $existing = $query()->whereIn('user_id', $chunk)->pluck('id', 'user_id');
+            $missing = $chunk->diff($existing->keys());
+            if ($missing->isNotEmpty()) {
+                $parent->getConnection()->table('v2_server_child_identity')->insertOrIgnore($missing->map(fn ($uid) => [
+                    'parent_id' => (int) $parent->id, 'child_id' => (int) $child->id, 'user_id' => (int) $uid,
+                ])->values()->all());
+                $existing = $query()->whereIn('user_id', $chunk)->pluck('id', 'user_id');
+            }
+            $identities = $identities->union($existing);
         }
-        $identities = DB::table('v2_server_child_identity')->where('parent_id', $parent->id)
-            ->where('child_id', $child->id)->whereIn('user_id', $users->pluck('id'))->pluck('id', 'user_id');
         return $users->map(function ($user) use ($child, $identities) {
             $row = $user instanceof Arrayable ? $user->toArray() : (array) $user;
             $uid = (int) $row['id'];

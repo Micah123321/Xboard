@@ -67,6 +67,7 @@ class ChildNodeRateTest extends TestCase
             $table->text('group_ids')->nullable();
             $table->text('protocol_settings')->nullable();
             $table->integer('parent_id')->nullable();
+            $table->boolean('child_rate_enabled')->default(false);
             $table->integer('machine_id')->nullable();
             $table->boolean('enabled')->default(true);
             $table->boolean('show')->default(true);
@@ -81,7 +82,14 @@ class ChildNodeRateTest extends TestCase
             $table->string('traffic_limit_status')->nullable();
             $table->timestamps();
         });
-        (require dirname(__DIR__, 2) . '/database/migrations/2026_10_18_000001_add_child_node_rate.php')->up();
+        $schema->create('v2_server_child_identity', function (Blueprint $table): void {
+            $table->bigIncrements('id');
+            $table->unsignedInteger('parent_id');
+            $table->unsignedInteger('child_id');
+            $table->unsignedInteger('user_id');
+            $table->unique(['parent_id', 'child_id', 'user_id'], 'child_identity_unique');
+            $table->index('user_id');
+        });
         $schema->create('v2_user', function (Blueprint $table): void {
             $table->increments('id');
             $table->integer('group_id')->default(1);
@@ -216,10 +224,58 @@ class ChildNodeRateTest extends TestCase
         self::assertNotSame($premium->uuid, $users[1]->uuid);
         self::assertSame(10, $users[1]->speed_limit);
         self::assertSame(2, $users[1]->device_limit);
+        DB::enableQueryLog();
+        DB::flushQueryLog();
         self::assertSame($users->toJson(), ServerService::getAvailableUsers($parent)->toJson());
+        self::assertCount(0, array_filter(DB::getQueryLog(), fn ($query) =>
+            str_starts_with(strtolower($query['query']), 'insert')));
+        DB::disableQueryLog();
         self::assertSame([1, 2], ChildNodeRateService::accountIds($users));
         self::assertSame(1, DB::table('v2_server_child_identity')->count());
         self::assertSame($premium->uuid, $premium->refresh()->uuid);
+    }
+
+    public function test_large_identity_sets_use_bounded_queries_and_insert_only_missing_rows(): void
+    {
+        $parent = $this->node(['group_ids' => []]);
+        $this->capable($parent);
+        $this->node(['parent_id' => $parent->id, 'child_rate_enabled' => true]);
+        foreach (array_chunk(range(1, 650), 200) as $ids) {
+            DB::table('v2_user')->insert(array_map(fn ($id) => ['id' => $id, 'uuid' => 'fixture-' . $id], $ids));
+        }
+        $first = ServerService::getAvailableUsers($parent);
+        self::assertCount(650, $first);
+        DB::enableQueryLog();
+        DB::flushQueryLog();
+        self::assertSame($first->toJson(), ServerService::getAvailableUsers($parent)->toJson());
+        $queries = DB::getQueryLog();
+        self::assertCount(0, array_filter($queries, fn ($query) => str_starts_with($query['query'], 'insert')));
+        self::assertCount(3, array_filter($queries, fn ($query) => str_contains($query['query'], 'v2_server_child_identity')));
+        foreach ($queries as $query) {
+            self::assertLessThanOrEqual(302, count($query['bindings']));
+        }
+        DB::disableQueryLog();
+    }
+
+    public function test_concurrent_first_insert_reuses_winning_unique_mapping(): void
+    {
+        $parent = $this->node(['group_ids' => []]);
+        $this->capable($parent);
+        $child = $this->node(['parent_id' => $parent->id, 'child_rate_enabled' => true]);
+        $user = $this->user();
+        $winner = null;
+        DB::connection()->beforeExecuting(function ($sql) use ($parent, $child, $user, &$winner): void {
+            if ($winner === null && str_starts_with($sql, 'insert') && str_contains($sql, 'v2_server_child_identity')) {
+                $winner = 0;
+                $winner = DB::table('v2_server_child_identity')->insertGetId([
+                    'parent_id' => $parent->id, 'child_id' => $child->id, 'user_id' => $user->id,
+                ]);
+            }
+        });
+        $users = ServerService::getAvailableUsers($parent);
+        self::assertNotNull($winner);
+        self::assertSame(ChildNodeRateService::AUTH_ID_BASE + $winner, $users[0]->id);
+        self::assertSame(1, DB::table('v2_server_child_identity')->count());
     }
 
     public function test_parent_without_groups_still_accepts_authorized_child_identities(): void

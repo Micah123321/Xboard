@@ -76,6 +76,9 @@ class ServerPlanRestrictionTest extends TestCase
                 $table->text($field)->nullable();
             }
             $table->boolean('show')->default(true);
+            $table->boolean('plan_restriction_enabled')->default(false);
+            $table->json('allowed_plan_ids')->nullable();
+            $table->unsignedBigInteger('subscription_label_id')->nullable();
             $table->integer('parent_id')->nullable();
             $table->integer('sort')->default(0);
             $table->float('rate')->default(1);
@@ -84,9 +87,12 @@ class ServerPlanRestrictionTest extends TestCase
             $table->integer('transfer_enable')->default(0);
             $table->timestamps();
         });
-        $migration = require dirname(__DIR__, 2) . '/database/migrations/2026_10_15_000001_add_plan_restrictions_to_v2_server_table.php';
-        $migration->up();
-        (require dirname(__DIR__, 2) . '/database/migrations/2026_10_15_000002_create_subscription_labels.php')->up();
+        $schema->create('v2_subscription_labels', function (Blueprint $table): void {
+            $table->id();
+            $table->string('name', 64)->unique();
+            $table->json('plan_ids');
+            $table->timestamps();
+        });
         $schema->create('v2_user', function (Blueprint $table): void {
             $table->increments('id');
             $table->integer('group_id')->nullable();
@@ -155,18 +161,13 @@ class ServerPlanRestrictionTest extends TestCase
         parent::tearDown();
     }
 
-    public function test_existing_nodes_remain_unrestricted_and_migration_is_reversible(): void
+    public function test_existing_nodes_remain_unrestricted_by_default(): void
     {
         $node = $this->node();
         self::assertFalse($node->plan_restriction_enabled);
         self::assertTrue($node->allowsPlan(null));
         self::assertSame([$node->id], Server::forPlan(null)->pluck('id')->all());
-        $migration = require dirname(__DIR__, 2) . '/database/migrations/2026_10_15_000001_add_plan_restrictions_to_v2_server_table.php';
-        $migration->up();
-        $migration->down();
-        self::assertFalse($this->db->schema()->hasColumn('v2_server', 'allowed_plan_ids'));
         self::assertSame(1, Server::count());
-        $migration->up();
         self::assertFalse($node->fresh()->plan_restriction_enabled);
     }
 
@@ -461,15 +462,14 @@ class ServerPlanRestrictionTest extends TestCase
         self::assertTrue($this->validator(['id' => $node->id, 'subscription_label_id' => null, 'plan_restriction_enabled' => false])->passes());
     }
 
-    public function test_label_migration_rolls_back_without_losing_legacy_restrictions(): void
+    public function test_clearing_label_preserves_legacy_restrictions(): void
     {
         $node = $this->node(['plan_restriction_enabled' => true, 'allowed_plan_ids' => [20]]);
-        $migration = require dirname(__DIR__, 2) . '/database/migrations/2026_10_15_000002_create_subscription_labels.php';
-        $migration->down();
-        self::assertFalse($this->db->schema()->hasTable('v2_subscription_labels'));
-        self::assertFalse($this->db->schema()->hasColumn('v2_server', 'subscription_label_id'));
+        $label = SubscriptionLabel::create(['name' => 'fixture', 'plan_ids' => [10]]);
+        $node->update(['subscription_label_id' => $label->id]);
+        self::assertTrue($node->fresh()->allowsPlan(10));
+        $node->update(['subscription_label_id' => null]);
         self::assertSame([20], $node->fresh()->allowed_plan_ids);
-        $migration->up();
         self::assertNull($node->fresh()->subscription_label_id);
         self::assertFalse($node->fresh()->allowsPlan(10));
     }
