@@ -54,126 +54,47 @@ class StatUserJob implements ShouldQueue
         $this->data = TrafficBillingJob::normalize($this->data);
 
         DB::transaction(function () use ($recordAt): void {
-            foreach ($this->data as $uid => $v) {
+            foreach (array_chunk($this->data, TrafficBillingJob::WRITE_BATCH_SIZE, true) as $chunk) {
                 try {
-                    $this->processUserStat($uid, $v, $recordAt);
+                    $this->processUserStats($chunk, $recordAt);
                 } catch (\Exception $e) {
-                    Log::error('StatUserJob failed for user ' . $uid . ': ' . $e->getMessage());
+                    Log::error('StatUserJob failed for user batch: ' . $e->getMessage());
                     throw $e;
                 }
             }
         }, 3);
     }
 
-    protected function processUserStat(int $uid, array $v, int $recordAt): void
+    protected function processUserStats(array $data, int $recordAt): void
     {
-        $driver = DB::connection()->getDriverName();
-        if ($driver === 'sqlite') {
-            $this->processUserStatForSqlite($uid, $v, $recordAt);
-        } elseif ($driver === 'pgsql') {
-            $this->processUserStatForPostgres($uid, $v, $recordAt);
-        } else {
-            $this->processUserStatForOtherDatabases($uid, $v, $recordAt);
-        }
-    }
-
-    protected function processUserStatForSqlite(int $uid, array $v, int $recordAt): void
-    {
-        $serverId = $this->getServerId();
-        $serverType = $this->getServerType();
-
-        DB::transaction(function () use ($uid, $v, $recordAt, $serverId, $serverType) {
-            $existingRecord = StatUser::where([
-                'user_id' => $uid,
-                'server_rate' => $this->server['rate'],
-                'server_id' => $serverId,
-                'server_type' => $serverType,
-                'record_at' => $recordAt,
-                'record_type' => $this->recordType,
-            ])->first();
-
-            if ($existingRecord) {
-                $existingRecord->update([
-                    'u' => $existingRecord->u + TrafficBillingJob::bill($v[0], $this->server['rate']),
-                    'd' => $existingRecord->d + TrafficBillingJob::bill($v[1], $this->server['rate']),
-                    'updated_at' => time(),
-                ]);
-            } else {
-                StatUser::create([
-                    'user_id' => $uid,
-                    'server_rate' => $this->server['rate'],
-                    'server_id' => $serverId,
-                    'server_type' => $serverType,
-                    'record_at' => $recordAt,
-                    'record_type' => $this->recordType,
-                    'u' => TrafficBillingJob::bill($v[0], $this->server['rate']),
-                    'd' => TrafficBillingJob::bill($v[1], $this->server['rate']),
-                    'created_at' => time(),
-                    'updated_at' => time(),
-                ]);
-            }
-        }, 3);
-    }
-
-    protected function processUserStatForOtherDatabases(int $uid, array $v, int $recordAt): void
-    {
-        $serverId = $this->getServerId();
-        $serverType = $this->getServerType();
-
-        StatUser::upsert(
-            [
-                'user_id' => $uid,
-                'server_rate' => $this->server['rate'],
-                'server_id' => $serverId,
-                'server_type' => $serverType,
-                'record_at' => $recordAt,
-                'record_type' => $this->recordType,
-                'u' => TrafficBillingJob::bill($v[0], $this->server['rate']),
-                'd' => TrafficBillingJob::bill($v[1], $this->server['rate']),
-                'created_at' => time(),
-                'updated_at' => time(),
-            ],
-            ['user_id', 'server_rate', 'server_id', 'server_type', 'record_at', 'record_type'],
-            [
-                'u' => DB::raw("u + VALUES(u)"),
-                'd' => DB::raw("d + VALUES(d)"),
-                'updated_at' => time(),
-            ]
-        );
-    }
-
-    /**
-     * PostgreSQL upsert with arithmetic increments using ON CONFLICT ... DO UPDATE
-     */
-    protected function processUserStatForPostgres(int $uid, array $v, int $recordAt): void
-    {
-        $table = (new StatUser())->getTable();
         $now = time();
-        $u = TrafficBillingJob::bill($v[0], $this->server['rate']);
-        $d = TrafficBillingJob::bill($v[1], $this->server['rate']);
-        $serverId = $this->getServerId();
-        $serverType = $this->getServerType();
-
-        $sql = "INSERT INTO {$table} (user_id, server_rate, server_id, server_type, record_at, record_type, u, d, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (user_id, server_rate, server_id, server_type, record_at, record_type)
-                DO UPDATE SET
-                    u = {$table}.u + EXCLUDED.u,
-                    d = {$table}.d + EXCLUDED.d,
-                    updated_at = EXCLUDED.updated_at";
-
-        DB::statement($sql, [
-            $uid,
-            $this->server['rate'],
-            $serverId,
-            $serverType,
-            $recordAt,
-            $this->recordType,
-            $u,
-            $d,
-            $now,
-            $now,
-        ]);
+        $rows = [];
+        foreach ($data as $uid => $traffic) {
+            $rows[] = [
+                'user_id' => $uid,
+                'server_rate' => $this->server['rate'],
+                'server_id' => $this->getServerId(),
+                'server_type' => $this->getServerType(),
+                'record_at' => $recordAt,
+                'record_type' => $this->recordType,
+                'u' => TrafficBillingJob::bill($traffic[0], $this->server['rate']),
+                'd' => TrafficBillingJob::bill($traffic[1], $this->server['rate']),
+                'created_at' => $now,
+                'updated_at' => $now,
+            ];
+        }
+        $table = (new StatUser())->getTable();
+        $grammar = DB::connection()->getQueryGrammar();
+        $updates = [];
+        foreach (['u', 'd', 'updated_at'] as $column) {
+            $incoming = in_array(DB::connection()->getDriverName(), ['sqlite', 'pgsql'], true)
+                ? $grammar->wrap('excluded') . '.' . $grammar->wrap($column)
+                : 'VALUES(' . $grammar->wrap($column) . ')';
+            $updates[$column] = DB::raw($column === 'updated_at'
+                ? $incoming : $grammar->wrapTable($table) . '.' . $grammar->wrap($column) . ' + ' . $incoming);
+        }
+        DB::table($table)->upsert($rows,
+            ['user_id', 'server_rate', 'server_id', 'server_type', 'record_at', 'record_type'], $updates);
     }
 
     private function getServerId(): int

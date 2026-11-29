@@ -17,6 +17,9 @@ class TrafficBillingJob implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
+    // Ten bindings per statistic row also fit SQLite's historical 999-variable limit.
+    public const WRITE_BATCH_SIZE = 90;
+
     public $tries = 5;
     public $timeout = 60;
     protected string $reportKey;
@@ -74,12 +77,57 @@ class TrafficBillingJob implements ShouldQueue
 
     public static function bill(int $bytes, $rate): int
     {
-        $value = $bytes * (float) $rate;
-        if ($bytes < 0 || !is_numeric($rate) || !is_finite((float) $rate) || (float) $rate < 0
-            || !is_finite($value) || $value >= PHP_INT_MAX) {
+        if ($bytes < 0 || !is_numeric($rate) || !is_finite((float) $rate)) {
             throw new InvalidArgumentException('Invalid traffic rate or billed byte overflow.');
         }
-        return (int) $value;
+        $decimal = is_float($rate) ? json_encode($rate, JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR) : trim((string) $rate);
+        preg_match('/^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/D', $decimal, $parts);
+        $fraction = $parts[3] ?? '';
+        $coefficient = ltrim($parts[2] . $fraction, '0');
+        if ($parts[1] === '-' && $coefficient !== '') {
+            throw new InvalidArgumentException('Invalid traffic rate or billed byte overflow.');
+        }
+        if ($bytes === 0 || $coefficient === '') return 0;
+
+        // Bound the exponent before converting it; extreme negative exponents floor to zero.
+        $exponentText = $parts[4] ?? '0';
+        $exponentDigits = ltrim(ltrim($exponentText, '+-'), '0');
+        $bound = strlen($decimal) + strlen((string) PHP_INT_MAX) + 1;
+        $exponent = strlen($exponentDigits) > strlen((string) $bound)
+            || (strlen($exponentDigits) === strlen((string) $bound) && strcmp($exponentDigits, (string) $bound) > 0)
+            ? $bound : (int) $exponentDigits;
+        if (str_starts_with($exponentText, '-')) $exponent = -$exponent;
+        $scale = strlen($fraction) - $exponent;
+        $trimmed = rtrim($coefficient, '0');
+        $scale -= strlen($coefficient) - strlen($trimmed);
+        $coefficient = $trimmed;
+
+        // Decimal long multiplication keeps both byte counts and database DECIMAL rates exact.
+        $left = (string) $bytes;
+        $digits = array_fill(0, strlen($left) + strlen($coefficient), 0);
+        for ($i = strlen($left) - 1; $i >= 0; $i--) {
+            for ($j = strlen($coefficient) - 1; $j >= 0; $j--) {
+                $position = $i + $j + 1;
+                $value = (int) $left[$i] * (int) $coefficient[$j] + $digits[$position];
+                $digits[$position] = $value % 10;
+                $digits[$position - 1] += intdiv($value, 10);
+            }
+        }
+        $product = ltrim(implode('', $digits), '0');
+        if ($scale > 0) {
+            if ($scale >= strlen($product)) return 0;
+            $product = substr($product, 0, -$scale);
+        } elseif (strlen($product) - $scale <= strlen((string) PHP_INT_MAX)) {
+            $product .= str_repeat('0', -$scale);
+        } else {
+            throw new InvalidArgumentException('Invalid traffic rate or billed byte overflow.');
+        }
+        $maximum = (string) PHP_INT_MAX;
+        if (strlen($product) > strlen($maximum)
+            || (strlen($product) === strlen($maximum) && strcmp($product, $maximum) > 0)) {
+            throw new InvalidArgumentException('Invalid traffic rate or billed byte overflow.');
+        }
+        return (int) $product;
     }
 
     public static function recordAt(int $timestamp, string $type = 'd'): int
@@ -106,6 +154,22 @@ class TrafficBillingJob implements ShouldQueue
         }
     }
 
+    /** Acquire every node before the sorted user union, independent of group order. */
+    public static function lockForSettlement(array $groups): void
+    {
+        $nodes = $users = [];
+        foreach ($groups as $group) {
+            $nodes[(int) $group->server['id']] = true;
+            foreach ($group->data as $uid => $_) $users[$uid] = true;
+        }
+        foreach (['v2_server' => $nodes, 'v2_user' => $users] as $table => $ids) {
+            ksort($ids, SORT_NUMERIC);
+            foreach (array_chunk(array_keys($ids), self::WRITE_BATCH_SIZE) as $chunk) {
+                DB::table($table)->whereIn('id', $chunk)->orderBy('id')->lockForUpdate()->pluck('id');
+            }
+        }
+    }
+
     public function settle(): bool
     {
         return DB::transaction(function (): bool {
@@ -122,20 +186,22 @@ class TrafficBillingJob implements ShouldQueue
                 return false;
             }
             $snapshot = ['rate' => (float) $this->server['rate'], 'raw_upload' => 0, 'raw_download' => 0, 'users' => []];
-            foreach ($this->data as $uid => $traffic) {
-                $snapshot['raw_upload'] += $traffic[0];
-                $snapshot['raw_download'] += $traffic[1];
-                $u = self::bill($traffic[0], $this->server['rate']);
-                $d = self::bill($traffic[1], $this->server['rate']);
-                $charged = DB::table('v2_user')->where('id', $uid)->incrementEach([
-                    'u' => $u, 'd' => $d,
-                ], ['t' => $this->receivedAt]);
-                $snapshot['users'][$uid] = [
-                    'final_u' => $traffic[0], 'final_d' => $traffic[1],
-                    'billed_u' => $charged ? $u : 0, 'billed_d' => $charged ? $d : 0,
-                ];
+            foreach (array_chunk($this->data, self::WRITE_BATCH_SIZE, true) as $chunk) {
+                $charged = $this->chargeUsers($chunk);
+                foreach ($chunk as $uid => $traffic) {
+                    $snapshot['raw_upload'] += $traffic[0];
+                    $snapshot['raw_download'] += $traffic[1];
+                    $snapshot['users'][$uid] = [
+                        'final_u' => $traffic[0], 'final_d' => $traffic[1],
+                        'billed_u' => isset($charged[$uid]) ? $charged[$uid][0] : 0,
+                        'billed_d' => isset($charged[$uid]) ? $charged[$uid][1] : 0,
+                    ];
+                }
             }
-            TrafficReport::create($key + [
+            $totals = TrafficReport::supportsRawTotals() ? [
+                'raw_upload' => $snapshot['raw_upload'], 'raw_download' => $snapshot['raw_download'],
+            ] : [];
+            TrafficReport::create($key + $totals + [
                 'payload_hash' => $this->payloadHash, 'received_at' => $this->receivedAt,
                 'billed_at' => time(), 'billing_snapshot' => json_encode($snapshot, JSON_THROW_ON_ERROR),
             ]);
@@ -143,6 +209,41 @@ class TrafficBillingJob implements ShouldQueue
             (new StatServerJob($this->server, $this->data, $this->protocol, 'd', $this->receivedAt))->handle();
             return true;
         }, 3);
+    }
+
+    private function chargeUsers(array $traffic): array
+    {
+        // Lock existing IDs in the normalized order before updating the set. Missing
+        // users stay in the raw receipt/statistics with zero billed snapshot bytes.
+        $ids = DB::table('v2_user')->whereIn('id', array_keys($traffic))
+            ->orderBy('id')->lockForUpdate()->pluck('id')->all();
+        if (!$ids) return [];
+
+        $grammar = DB::connection()->getQueryGrammar();
+        $idColumn = $grammar->wrap('id');
+        $uCases = $dCases = [];
+        $uBindings = $dBindings = $charged = [];
+        foreach ($ids as $uid) {
+            $charged[$uid] = [self::bill($traffic[$uid][0], $this->server['rate']), self::bill($traffic[$uid][1], $this->server['rate'])];
+            $uCases[] = 'WHEN ? THEN ?';
+            $dCases[] = 'WHEN ? THEN ?';
+            array_push($uBindings, $uid, $charged[$uid][0]);
+            array_push($dBindings, $uid, $charged[$uid][1]);
+        }
+        $u = $grammar->wrap('u');
+        $d = $grammar->wrap('d');
+        $table = $grammar->wrapTable('v2_user');
+        $placeholders = implode(', ', array_fill(0, count($ids), '?'));
+        // PostgreSQL infers native prepared CASE result parameters from the ELSE arm.
+        $zero = DB::connection()->getDriverName() === 'pgsql' ? 'CAST(0 AS BIGINT)' : '0';
+        $t = $grammar->wrap('t');
+        DB::update(
+            "UPDATE {$table} SET {$u} = {$u} + CASE {$idColumn} " . implode(' ', $uCases) . " ELSE {$zero} END, "
+            . "{$d} = {$d} + CASE {$idColumn} " . implode(' ', $dCases) . " ELSE {$zero} END, "
+            . "{$t} = CASE WHEN {$t} IS NULL OR {$t} < ? THEN ? ELSE {$t} END WHERE {$idColumn} IN ({$placeholders})",
+            array_merge($uBindings, $dBindings, [$this->receivedAt, $this->receivedAt], $ids),
+        );
+        return $charged;
     }
 
     public function notify(): void

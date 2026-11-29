@@ -306,7 +306,8 @@ class StatControllerTrafficRankWindowTest extends TestCase
         $connection = $this->db->getConnection();
         $connection->enableQueryLog();
         $this->assertSame(['upload' => 0, 'download' => 0, 'total' => 0], $this->invoke('queryLast24HoursTraffic', $now));
-        $this->assertCount(1, $connection->getQueryLog());
+        // SQLite's two schema queries plus one aggregate; no snapshot rows are loaded.
+        $this->assertCount(3, $connection->getQueryLog());
         foreach ([[0, 0], [3, 5], [4294967296, 8589934592]] as [$upload, $download]) {
             $connection->table('v2_traffic_report')->insert([
                 'received_at' => $now - 1,
@@ -315,7 +316,8 @@ class StatControllerTrafficRankWindowTest extends TestCase
         }
         $connection->flushQueryLog();
         $this->assertSame(['upload' => 4294967299, 'download' => 8589934597, 'total' => 12884901896], $this->invoke('queryLast24HoursTraffic', $now));
-        $this->assertCount(1, $connection->getQueryLog());
+        // SQLite's two schema queries plus one aggregate; no snapshot rows are loaded.
+        $this->assertCount(3, $connection->getQueryLog());
     }
 
     public function test_partial_raw_totals_fall_back_without_double_counting(): void
@@ -331,6 +333,108 @@ class StatControllerTrafficRankWindowTest extends TestCase
             'received_at' => $now - 1, 'billing_snapshot' => json_encode(['raw_upload' => 7, 'raw_download' => 11]),
         ]);
         $this->assertSame(['upload' => 22, 'download' => 36, 'total' => 58], $this->invoke('queryLast24HoursTraffic', $now));
+    }
+
+    public static function invalidRawTotals(): array
+    {
+        return [
+            'JSON null' => ['null'], 'negative integer' => ['-1'],
+            'fraction' => ['1.5'], 'integral float' => ['1.0'], 'scientific number' => ['1e0'],
+            'numeric string' => ['"12"'], 'empty string' => ['""'],
+            'boolean' => ['true'], 'array' => ['[]'], 'object' => ['{}'],
+            'int64 overflow' => ['9223372036854775808'],
+        ];
+    }
+
+    #[DataProvider('invalidRawTotals')]
+    public function test_invalid_json_total_in_either_direction_uses_exclusive_fallback(string $invalid): void
+    {
+        $now = 1795176000;
+        $connection = $this->db->getConnection();
+        $connection->table('v2_traffic_report')->insert([
+            'id' => 1, 'received_at' => $now - 1,
+            'billing_snapshot' => '{"raw_upload":7,"raw_download":11}',
+        ]);
+        foreach (['raw_upload', 'raw_download'] as $direction) {
+            $raw = $direction === 'raw_upload'
+                ? '"raw_upload":' . $invalid . ',"raw_download":1000'
+                : '"raw_upload":1000,"raw_download":' . $invalid;
+            $snapshot = '{' . $raw . ',"users":{"1":{"final_u":3,"final_d":5}}}';
+            $connection->table('v2_traffic_report')->updateOrInsert(['id' => 2], [
+                'received_at' => $now - 1, 'billing_snapshot' => $snapshot,
+            ]);
+            $this->assertSame(['upload' => 10, 'download' => 16, 'total' => 26], $this->invoke('queryLast24HoursTraffic', $now));
+            // With no valid fallback, the history must remain incomplete.
+            $connection->table('v2_traffic_report')->where('id', 2)->update(['billing_snapshot' => '{' . $raw . '}']);
+            $this->assertNull($this->invoke('queryLast24HoursTraffic', $now));
+        }
+    }
+
+    public function test_json_integer_maximum_remains_valid_without_loading_snapshot_rows(): void
+    {
+        $connection = $this->db->getConnection();
+        $now = 1795176000;
+        $connection->table('v2_traffic_report')->insert([
+            'received_at' => $now - 1, 'billing_snapshot' => '{"raw_upload":9223372036854775807,"raw_download":0}',
+        ]);
+        $connection->enableQueryLog();
+        $this->assertSame(['upload' => PHP_INT_MAX, 'download' => 0, 'total' => PHP_INT_MAX], $this->invoke('queryLast24HoursTraffic', $now));
+        $this->assertCount(3, $connection->getQueryLog());
+    }
+
+    public static function receiptSqlDrivers(): array
+    {
+        return [
+            'mysql' => ['mysql', \Illuminate\Database\MySqlConnection::class],
+            'pgsql' => ['pgsql', \Illuminate\Database\PostgresConnection::class],
+        ];
+    }
+
+    #[DataProvider('receiptSqlDrivers')]
+    public function test_legacy_receipt_queries_compile_for_server_dialects_without_connections(string $driver, string $class): void
+    {
+        $connection = \Mockery::mock($class)->makePartial();
+        $connection->__construct(static function () {
+            throw new \LogicException('SQL compilation must never open a database connection.');
+        }, 'synthetic', 'fixture_', ['driver' => $driver]);
+        $schema = \Mockery::mock(\Illuminate\Database\Schema\Builder::class);
+        $schema->shouldReceive('hasColumns')->once()->with('v2_traffic_report', ['raw_upload', 'raw_download'])->andReturnFalse();
+        $connection->shouldReceive('getSchemaBuilder')->once()->andReturn($schema);
+        $queries = [];
+        $connection->shouldReceive('select')->andReturnUsing(function ($sql, $bindings) use (&$queries): array {
+            $queries[] = ['query' => $sql, 'bindings' => $bindings];
+            return str_contains($sql, 'legacy_count') ? [(object) ['upload' => 7, 'download' => 11, 'legacy_count' => 1]] : [];
+        });
+        $manager = $this->db->getDatabaseManager();
+        $manager->extend($driver, fn () => $connection);
+        $this->db->addConnection(['driver' => $driver], 'receipt-grammar');
+        $manager->setDefaultConnection('receipt-grammar');
+        try {
+            $now = 1795176000;
+            $result = $this->invoke('queryLast24HoursTraffic', $now);
+            $this->assertSame($driver === 'mysql' ? ['upload' => 7, 'download' => 11, 'total' => 18] : ['upload' => 0, 'download' => 0, 'total' => 0], $result);
+            $this->assertCount($driver === 'mysql' ? 2 : 1, $queries);
+            foreach ($queries as $query) {
+                $this->assertSame([$now - 86400, $now], $query['bindings']);
+                $this->assertStringContainsString($connection->getQueryGrammar()->wrapTable('v2_traffic_report'), $query['query']);
+            }
+            if ($driver === 'mysql') {
+                $fallback = $queries[1]['query'];
+                $this->assertStringContainsString("JSON_TYPE(JSON_EXTRACT(billing_snapshot, '$.raw_upload')) = 'INTEGER'", $fallback);
+                $this->assertStringContainsString("JSON_TYPE(JSON_EXTRACT(billing_snapshot, '$.raw_download')) = 'INTEGER'", $fallback);
+                $this->assertStringContainsString('AS DECIMAL(20, 0)) BETWEEN 0 AND ' . PHP_INT_MAX, $fallback);
+                $this->assertSame(1, preg_match('/CASE WHEN JSON_VALID.*?ELSE 0 END/', $fallback, $match));
+                $this->assertSame(3, substr_count($queries[0]['query'], $match[0]));
+                $this->assertStringContainsString("THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(billing_snapshot, '$.raw_upload')) AS DECIMAL(20, 0))", $queries[0]['query']);
+                $this->assertStringContainsString('(' . $match[0] . ') = 0', $fallback);
+            } else {
+                $this->assertStringNotContainsString('JSON_', $queries[0]['query']);
+                $this->assertStringContainsString('order by "received_at" asc, "id" asc limit 250', $queries[0]['query']);
+            }
+        } finally {
+            $manager->setDefaultConnection('default');
+            \Mockery::close();
+        }
     }
 
     public function test_legacy_pagination_keeps_equal_timestamps_and_out_of_order_ids(): void
@@ -350,8 +454,8 @@ class StatControllerTrafficRankWindowTest extends TestCase
         ]);
         $connection->enableQueryLog();
         $this->assertSame(['upload' => 281632, 'download' => 563261, 'total' => 844893], $this->invoke('queryLast24HoursTraffic', $now));
-        // Three full legacy batches, a final empty batch, and one aggregate query.
-        $this->assertCount(5, $connection->getQueryLog());
+        // Two schema queries, aggregate, three legacy batches and a final empty batch.
+        $this->assertCount(7, $connection->getQueryLog());
     }
 
     public static function incompleteSnapshots(): array
@@ -371,6 +475,61 @@ class StatControllerTrafficRankWindowTest extends TestCase
             'received_at' => $now - 60, 'billing_snapshot' => $snapshot,
         ]);
         $this->assertNull($this->invoke('queryLast24HoursTraffic', $now));
+    }
+
+    public function test_numeric_totals_skip_snapshot_payloads_and_keep_legacy_rows_in_the_same_window(): void
+    {
+        $connection = $this->db->getConnection();
+        $this->container->instance('db.schema', $connection->getSchemaBuilder());
+        (require __DIR__ . '/../../../database/migrations/2026_11_30_000001_add_traffic_report_totals.php')->up();
+        $now = 1795176000;
+        foreach ([[$now - 86401, 999, 999], [$now - 86400, 0, 0], [$now - 1, 4294967296, 8589934592], [$now, 999, 999]] as [$at, $u, $d]) {
+            $connection->table('v2_traffic_report')->insert([
+                'received_at' => $at, 'raw_upload' => $u, 'raw_download' => $d,
+                // A malformed snapshot proves the numeric path never decodes new payloads.
+                'billing_snapshot' => '{',
+            ]);
+        }
+        $connection->enableQueryLog();
+        $this->assertSame(['upload' => 4294967296, 'download' => 8589934592, 'total' => 12884901888], $this->invoke('queryLast24HoursTraffic', $now));
+        $this->assertCount(3, $connection->getQueryLog());
+        $aggregate = $connection->getQueryLog()[2]['query'];
+        $this->assertStringNotContainsString('billing_snapshot', $aggregate);
+        $this->assertStringNotContainsString('JSON_', $aggregate);
+
+        foreach ([
+            [null, null, ['raw_upload' => 3, 'raw_download' => 5]],
+            [null, null, ['users' => [999 => ['final_u' => 7, 'final_d' => 11]]]],
+            [1000, null, ['raw_upload' => 13, 'raw_download' => 17]],
+            [null, 1000, ['users' => [1 => ['final_u' => 19, 'final_d' => 23]]]],
+        ] as [$u, $d, $snapshot]) {
+            $connection->table('v2_traffic_report')->insert([
+                'received_at' => $now - 10, 'raw_upload' => $u, 'raw_download' => $d,
+                'billing_snapshot' => json_encode($snapshot),
+            ]);
+        }
+        $connection->flushQueryLog();
+        $this->assertSame(['upload' => 4294967338, 'download' => 8589934648, 'total' => 12884901986], $this->invoke('queryLast24HoursTraffic', $now));
+        $this->assertCount(4, $connection->getQueryLog());
+        $legacyQuery = $connection->getQueryLog()[3]['query'];
+        $this->assertStringContainsString('"raw_upload" is null or "raw_download" is null', $legacyQuery);
+        $connection->table('v2_traffic_report')->insert(['received_at' => $now - 1, 'billing_snapshot' => '{']);
+        $this->assertNull($this->invoke('queryLast24HoursTraffic', $now));
+    }
+
+    public function test_totals_migration_keeps_old_receipts_null_and_reverses_on_memory_database(): void
+    {
+        $connection = $this->db->getConnection();
+        $connection->table('v2_traffic_report')->insert(['received_at' => 1, 'billing_snapshot' => '{}']);
+        $this->container->instance('db.schema', $connection->getSchemaBuilder());
+        $migration = require __DIR__ . '/../../../database/migrations/2026_11_30_000001_add_traffic_report_totals.php';
+        $migration->up();
+        $row = $connection->table('v2_traffic_report')->first();
+        $this->assertNull($row->raw_upload);
+        $this->assertNull($row->raw_download);
+        $migration->down();
+        $this->assertFalse($connection->getSchemaBuilder()->hasColumn('v2_traffic_report', 'raw_upload'));
+        $this->assertSame(1, $connection->table('v2_traffic_report')->count());
     }
 
     private function insertBucket(string $table, int $timestamp, int $upload, int $download, string $type = 'd'): void

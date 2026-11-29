@@ -89,6 +89,7 @@ class ChildNodeTrafficTest extends TestCase
         });
         (require __DIR__ . '/../../database/migrations/2026_08_28_000001_create_traffic_reports_table.php')->up();
         (require __DIR__ . '/../../database/migrations/2026_09_01_000001_create_access_traffic_tables.php')->up();
+        (require __DIR__ . '/../../database/migrations/2026_11_30_000001_add_traffic_report_totals.php')->up();
         foreach (['v2_stat_user', 'v2_stat_server'] as $name) {
             $schema->create($name, function (Blueprint $table) use ($name): void {
                 $table->increments('id');
@@ -182,6 +183,8 @@ class ChildNodeTrafficTest extends TestCase
         self::assertSame([10, 10, 5], DB::table('v2_server')->whereIn('id', [1, 2, 3])->orderBy('id')->pluck('u')->all());
         self::assertSame([40, 30, 10], DB::table('v2_stat_user')->orderBy('server_id')->pluck('u')->all());
         self::assertSame(3, DB::table('v2_traffic_report')->count());
+        self::assertSame([10, 10, 5], DB::table('v2_traffic_report')->orderBy('node_id')->pluck('raw_upload')->all());
+        self::assertSame([20, 20, 10], DB::table('v2_traffic_report')->orderBy('node_id')->pluck('raw_download')->all());
         self::assertSame(TrafficBillingJob::fingerprint($traffic), DB::table('v2_traffic_report')->where('node_id', 1)->value('payload_hash'));
     }
 
@@ -213,6 +216,45 @@ class ChildNodeTrafficTest extends TestCase
         Redis::swap(Mockery::mock()->shouldReceive('sadd')->times(3)->andReturn(1)->getMock());
         unserialize(serialize($job))->handle();
         self::assertSame(16, DB::table('v2_user')->where('id', 1)->value('u'));
+    }
+
+    public function test_group_locks_cover_sorted_nodes_then_user_union_before_any_settlement(): void
+    {
+        $group = fn (int $node, array $data, float $rate, string $id) => new TrafficBillingJob(
+            ['id' => $node, 'type' => 'vmess', 'rate' => $rate], $data, 'vmess', $this->now, $id,
+        );
+        $jobs = [
+            [new ChildNodeTrafficBillingJob([
+                $group(4, [2 => [3, 5]], 1.5, 'reverse-root'),
+                $group(3, [1 => [3, 5], 999 => [7, 9]], 0.5, 'reverse-child'),
+            ]), [3, 4], [1, 2, 999]],
+            [new ChildNodeTrafficBillingJob([
+                $group(1, [1 => [3, 5]], 1.5, 'forward-root'),
+                $group(2, [2 => [3, 5]], 0.5, 'forward-child'),
+            ]), [1, 2], [1, 2]],
+        ];
+        $connection = DB::connection();
+        $connection->enableQueryLog();
+        foreach ($jobs as [$job, $nodes, $users]) {
+            $connection->flushQueryLog();
+            $job->handle();
+            $queries = $connection->getQueryLog();
+            self::assertStringStartsWith('select "id" from "v2_server"', $queries[0]['query']);
+            self::assertSame($nodes, $queries[0]['bindings']);
+            self::assertStringContainsString('order by "id" asc', $queries[0]['query']);
+            self::assertStringStartsWith('select "id" from "v2_user"', $queries[1]['query']);
+            self::assertSame($users, $queries[1]['bindings']);
+            self::assertStringContainsString('order by "id" asc', $queries[1]['query']);
+            // Only the two sorted lock reads may precede the root receipt check.
+            self::assertStringContainsString('v2_server', $queries[2]['query']);
+            unserialize(serialize($job))->handle();
+        }
+        self::assertSame([5, 5], DB::table('v2_user')->orderBy('id')->pluck('u')->all());
+        self::assertSame([9, 9], DB::table('v2_user')->orderBy('id')->pluck('d')->all());
+        self::assertSame(4, DB::table('v2_traffic_report')->count());
+        $snapshot = json_decode(DB::table('v2_traffic_report')->where('node_id', 3)->value('billing_snapshot'), true);
+        self::assertSame(0.5, $snapshot['rate']);
+        self::assertSame(['final_u' => 7, 'final_d' => 9, 'billed_u' => 0, 'billed_d' => 0], $snapshot['users'][999]);
     }
 
     public function test_forged_cross_parent_and_missing_child_are_all_or_nothing(): void

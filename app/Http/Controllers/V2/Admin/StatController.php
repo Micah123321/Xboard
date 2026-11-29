@@ -12,6 +12,7 @@ use App\Models\Stat;
 use App\Models\StatServer;
 use App\Models\StatUser;
 use App\Models\Ticket;
+use App\Models\TrafficReport;
 use App\Models\User;
 use App\Services\StatisticalService;
 use App\Services\UserOnlineService;
@@ -667,14 +668,11 @@ class StatController extends Controller
         $query = DB::table('v2_traffic_report')
             ->where('received_at', '>=', $now - 86400)
             ->where('received_at', '<', $now);
-        if (in_array(DB::connection()->getDriverName(), ['mysql', 'mariadb', 'sqlite'], true)) {
-            $uploadExpression = "CASE WHEN JSON_VALID(billing_snapshot) THEN JSON_EXTRACT(billing_snapshot, '$.raw_upload') ELSE NULL END";
-            $downloadExpression = "CASE WHEN JSON_VALID(billing_snapshot) THEN JSON_EXTRACT(billing_snapshot, '$.raw_download') ELSE NULL END";
-            // Inspect legacy coverage in the same scan; modern receipts need no second JSON scan.
-            $hasTotals = "({$uploadExpression}) IS NOT NULL AND ({$downloadExpression}) IS NOT NULL";
+        if (TrafficReport::supportsRawTotals()) {
+            $hasTotals = 'raw_upload IS NOT NULL AND raw_download IS NOT NULL';
             $totals = (clone $query)
-                ->selectRaw("COALESCE(SUM(CASE WHEN ({$downloadExpression}) IS NOT NULL THEN {$uploadExpression} ELSE 0 END), 0) as upload")
-                ->selectRaw("COALESCE(SUM(CASE WHEN ({$uploadExpression}) IS NOT NULL THEN {$downloadExpression} ELSE 0 END), 0) as download")
+                ->selectRaw("COALESCE(SUM(CASE WHEN {$hasTotals} THEN raw_upload ELSE 0 END), 0) as upload")
+                ->selectRaw("COALESCE(SUM(CASE WHEN {$hasTotals} THEN raw_download ELSE 0 END), 0) as download")
                 ->selectRaw("COALESCE(SUM(CASE WHEN {$hasTotals} THEN 0 ELSE 1 END), 0) as legacy_count")
                 ->first();
             $upload = (int) $totals->upload;
@@ -682,7 +680,38 @@ class StatController extends Controller
             if ((int) $totals->legacy_count === 0) {
                 return ['upload' => $upload, 'download' => $download, 'total' => $upload + $download];
             }
-            $query->whereRaw("(({$uploadExpression}) IS NULL OR ({$downloadExpression}) IS NULL)");
+            $query->where(function ($query): void {
+                $query->whereNull('raw_upload')->orWhereNull('raw_download');
+            });
+        } elseif (in_array(DB::connection()->getDriverName(), ['mysql', 'mariadb', 'sqlite'], true)) {
+            $uploadExpression = "JSON_EXTRACT(billing_snapshot, '$.raw_upload')";
+            $downloadExpression = "JSON_EXTRACT(billing_snapshot, '$.raw_download')";
+            $valid = $values = [];
+            foreach (['raw_upload' => $uploadExpression, 'raw_download' => $downloadExpression] as $key => $expression) {
+                if (DB::connection()->getDriverName() === 'sqlite') {
+                    // JSON_TYPE alone labels out-of-int64 literals as integers; extraction becomes REAL.
+                    $valid[] = "JSON_TYPE(billing_snapshot, '$.{$key}') = 'integer' AND TYPEOF({$expression}) = 'integer' AND {$expression} >= 0";
+                    $values[$key] = $expression;
+                } else {
+                    $values[$key] = "CAST(JSON_UNQUOTE({$expression}) AS DECIMAL(20, 0))";
+                    $valid[] = "JSON_TYPE({$expression}) = 'INTEGER' AND {$values[$key]} BETWEEN 0 AND " . PHP_INT_MAX;
+                }
+            }
+            // Match PHP's non-negative integer pair check. NULL/malformed values always use fallback.
+            $hasTotals = 'CASE WHEN JSON_VALID(billing_snapshot) THEN COALESCE((' . implode(' AND ', $valid) . '), 0) ELSE 0 END';
+            $uploadExpression = $values['raw_upload'];
+            $downloadExpression = $values['raw_download'];
+            $totals = (clone $query)
+                ->selectRaw("COALESCE(SUM(CASE WHEN ({$hasTotals}) = 1 THEN {$uploadExpression} ELSE 0 END), 0) as upload")
+                ->selectRaw("COALESCE(SUM(CASE WHEN ({$hasTotals}) = 1 THEN {$downloadExpression} ELSE 0 END), 0) as download")
+                ->selectRaw("COALESCE(SUM(CASE WHEN ({$hasTotals}) = 1 THEN 0 ELSE 1 END), 0) as legacy_count")
+                ->first();
+            $upload = (int) $totals->upload;
+            $download = (int) $totals->download;
+            if ((int) $totals->legacy_count === 0) {
+                return ['upload' => $upload, 'download' => $download, 'total' => $upload + $download];
+            }
+            $query->whereRaw("({$hasTotals}) = 0");
         }
         $lastReceivedAt = null;
         $lastId = 0;
@@ -700,6 +729,15 @@ class StatController extends Controller
 
             foreach ($reports as $report) {
                 $snapshot = json_decode($report->billing_snapshot ?? '', true);
+                $lastReceivedAt = (int) $report->received_at;
+                $lastId = (int) $report->id;
+                if (is_array($snapshot) && isset($snapshot['raw_upload'], $snapshot['raw_download'])
+                    && is_int($snapshot['raw_upload']) && is_int($snapshot['raw_download'])
+                    && $snapshot['raw_upload'] >= 0 && $snapshot['raw_download'] >= 0) {
+                    $upload += $snapshot['raw_upload'];
+                    $download += $snapshot['raw_download'];
+                    continue;
+                }
                 if (!is_array($snapshot) || !isset($snapshot['users']) || !is_array($snapshot['users'])) {
                     return null;
                 }
@@ -713,8 +751,6 @@ class StatController extends Controller
                     $upload += $traffic['final_u'];
                     $download += $traffic['final_d'];
                 }
-                $lastReceivedAt = (int) $report->received_at;
-                $lastId = (int) $report->id;
             }
         } while ($reports->count() === 250);
 

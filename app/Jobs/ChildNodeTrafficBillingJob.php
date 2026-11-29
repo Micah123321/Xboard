@@ -32,6 +32,7 @@ class ChildNodeTrafficBillingJob implements ShouldQueue
     public function handle(): void
     {
         DB::transaction(function (): void {
+            TrafficBillingJob::lockForSettlement($this->groups);
             // Root receipt guards the complete wire payload, including newly introduced children.
             if (!$this->groups[0]->settle()) return;
             foreach (array_slice($this->groups, 1) as $group) $group->settle();

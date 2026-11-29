@@ -123,6 +123,38 @@ class TrafficBillingJobTest extends TestCase
         self::assertSame(Carbon::parse('2026-08-31', 'Asia/Shanghai')->timestamp, DB::table('v2_stat_user')->value('record_at'));
     }
 
+    public function test_migrated_receipt_totals_include_missing_users_and_zero_billed_traffic(): void
+    {
+        (require __DIR__ . '/../../database/migrations/2026_11_30_000001_add_traffic_report_totals.php')->up();
+        self::assertTrue(\App\Models\TrafficReport::supportsRawTotals(), json_encode($this->db->schema()->getColumnListing('v2_traffic_report')));
+        $this->server['rate'] = 0.5;
+        $job = $this->job('numeric-totals', [999 => [7, 9], 2 => [1, 1], 1 => [3, 5]]);
+        self::assertTrue($job->settle());
+        self::assertFalse(unserialize(serialize($job))->settle());
+        $report = DB::table('v2_traffic_report')->first();
+        self::assertSame(11, $report->raw_upload);
+        self::assertSame(15, $report->raw_download);
+        $snapshot = json_decode($report->billing_snapshot, true);
+        self::assertSame(['final_u' => 7, 'final_d' => 9, 'billed_u' => 0, 'billed_d' => 0], $snapshot['users'][999]);
+        self::assertSame(['final_u' => 1, 'final_d' => 1, 'billed_u' => 0, 'billed_d' => 0], $snapshot['users'][2]);
+        self::assertSame(1, DB::table('v2_user')->where('id', 1)->value('u'));
+        self::assertSame(2, DB::table('v2_user')->where('id', 1)->value('d'));
+        self::assertSame(3, DB::table('v2_stat_user')->count());
+        self::assertSame(4, (int) DB::table('v2_stat_user')->sum('u'));
+        self::assertSame(11, DB::table('v2_stat_server')->value('u'));
+    }
+
+    public function test_batch_statistics_add_to_existing_rows_without_overwriting_creation_time(): void
+    {
+        $this->job('first')->settle();
+        DB::table('v2_stat_user')->update(['created_at' => 123]);
+        $this->job('second')->settle();
+        self::assertSame(2, DB::table('v2_stat_user')->count());
+        self::assertSame([8, 2], DB::table('v2_stat_user')->orderBy('user_id')->pluck('u')->all());
+        self::assertSame([14, 2], DB::table('v2_stat_user')->orderBy('user_id')->pluck('d')->all());
+        self::assertSame([123, 123], DB::table('v2_stat_user')->orderBy('user_id')->pluck('created_at')->all());
+    }
+
     public function test_carried_quota_is_available_until_billed_total_is_exhausted_and_retry_charges_once(): void
     {
         $this->db->schema()->table('v2_user', function (Blueprint $table): void {
@@ -202,6 +234,7 @@ class TrafficBillingJobTest extends TestCase
 
     public function test_last_write_failure_rolls_back_ledger_and_all_aggregates_then_retries(): void
     {
+        (require __DIR__ . '/../../database/migrations/2026_11_30_000001_add_traffic_report_totals.php')->up();
         Redis::swap(Mockery::mock()->shouldNotReceive('sadd')->getMock());
         DB::unprepared("CREATE TRIGGER fail_total BEFORE UPDATE ON v2_server BEGIN SELECT RAISE(ABORT, 'injected failure'); END");
         $job = $this->job();
@@ -305,6 +338,82 @@ class TrafficBillingJobTest extends TestCase
         self::assertSame(0, TrafficBillingJob::bill(1, 0.5));
         self::assertSame(4, TrafficBillingJob::bill(3, 1.5));
         self::assertSame(0, TrafficBillingJob::bill(100, 0));
+    }
+
+    public static function exactBillingCases(): array
+    {
+        return [
+            'float decimal' => [100, 0.29, 29],
+            'database decimal' => [100, '0.29000000', 29],
+            'scientific decimal' => [100, '2.9e-1', 29],
+            'leading decimal and whitespace' => [100, '  +.29E0  ', 29],
+            'floor per direction' => [3, 1.5, 4],
+            'large exact integer' => [9007199254740993, '1', 9007199254740993],
+            'float round trip' => [10000000000000000, 1.0000000000000002, 10000000000000002],
+            'maximum integer' => [PHP_INT_MAX, '1.000', PHP_INT_MAX],
+            'half maximum' => [PHP_INT_MAX, '0.5', 4611686018427387903],
+            'decimal maximum' => [PHP_INT_MAX, '0.29', 2674777890687884984],
+            'floor below overflow' => [1, '9223372036854775807.999', PHP_INT_MAX],
+            'tiny scientific rate' => [PHP_INT_MAX, '1e-100000000000000000000', 0],
+            'zero scientific rate' => [PHP_INT_MAX, '0e999999999999999999999', 0],
+            'negative zero' => [100, '-0.000', 0],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('exactBillingCases')]
+    public function test_billing_uses_exact_decimal_multiplication(int $bytes, mixed $rate, int $expected): void
+    {
+        self::assertSame($expected, TrafficBillingJob::bill($bytes, $rate));
+    }
+
+    public function test_exact_billing_rejects_overflow_and_negative_underflow_without_writes(): void
+    {
+        foreach ([[1, '9223372036854775808'], [PHP_INT_MAX, '1.000000000000000001'],
+            [2, '4.611686018427387904e18'], [1, '-1e-9999'], [1, '1e309']] as [$bytes, $rate]) {
+            try {
+                TrafficBillingJob::bill($bytes, $rate);
+                self::fail('Expected invalid rate or billed byte overflow');
+            } catch (\InvalidArgumentException) {
+                self::assertSame(0, DB::table('v2_traffic_report')->count());
+            }
+        }
+    }
+
+    public function test_decimal_rate_matches_account_snapshot_and_user_stats_per_direction(): void
+    {
+        $this->server['rate'] = '0.29000000';
+        $job = $this->job('exact-decimal', [1 => [100, 100], 2 => [3, 3]]);
+        $job->settle();
+        self::assertFalse(unserialize(serialize($job))->settle());
+        $snapshot = json_decode(DB::table('v2_traffic_report')->value('billing_snapshot'), true);
+        self::assertSame(29, $snapshot['users'][1]['billed_u']);
+        self::assertSame(29, $snapshot['users'][1]['billed_d']);
+        self::assertSame([29, 0], DB::table('v2_user')->orderBy('id')->pluck('u')->all());
+        self::assertSame([29, 0], DB::table('v2_stat_user')->orderBy('user_id')->pluck('d')->all());
+    }
+
+    public function test_out_of_order_receipts_keep_latest_user_time_while_billing_both(): void
+    {
+        $newer = new TrafficBillingJob($this->server, [1 => [3, 5]], 'vmess', $this->receivedAt + 60, 'newer');
+        $older = $this->job('older', [1 => [3, 5], 2 => [1, 1]]);
+        $newer->settle();
+        $older->settle();
+        self::assertFalse(unserialize(serialize($older))->settle());
+        self::assertSame($this->receivedAt + 60, DB::table('v2_user')->where('id', 1)->value('t'));
+        self::assertSame($this->receivedAt, DB::table('v2_user')->where('id', 2)->value('t'));
+        self::assertSame(8, DB::table('v2_user')->where('id', 1)->value('u'));
+        self::assertSame(14, DB::table('v2_user')->where('id', 1)->value('d'));
+        self::assertSame(2, DB::table('v2_traffic_report')->count());
+    }
+
+    public function test_account_update_and_stats_keep_more_than_two_gibibytes(): void
+    {
+        $this->server['rate'] = '1';
+        $this->job('large-account', [1 => [2147483648, 4294967296]])->settle();
+        self::assertSame(2147483648, DB::table('v2_user')->where('id', 1)->value('u'));
+        self::assertSame(4294967296, DB::table('v2_user')->where('id', 1)->value('d'));
+        self::assertSame(2147483648, DB::table('v2_stat_user')->value('u'));
+        self::assertSame(4294967296, DB::table('v2_stat_user')->value('d'));
     }
 
     public function test_dispatches_one_full_batch_with_received_time_rate_and_both_hooks(): void
