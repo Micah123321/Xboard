@@ -1,0 +1,67 @@
+# Performance remediation — 2026-11-30
+
+Status: all 15 implementation areas addressed; admin browser acceptance remains blocked by the host TEST_DATA_GUARD. Do not treat this record as unconditional completion. Existing user changes are preserved. No production migration, rollout or business-data test was performed.
+
+## Scope and acceptance
+
+| Area | Final change | Verification |
+| --- | --- | --- |
+| PHP devices | Node reverse index, wire-identity fragments, atomic Lua batches, batched CASE writes, HTTP and WS integration | Real Redis and isolated unit tests passed; partial child updates, expiry, failures and invalid WS input covered |
+| PHP billing | 90-user chunks, ordered locks, batch statistics upsert, exact decimal floor, monotonic last-active time | Missing users, tail chunks, duplicate receipts, rollback, large byte counts and SQL dialect generation passed |
+| PHP reporting | Nullable numeric raw totals; mutually exclusive legacy fallback | Mixed old/new receipts, exact 24h boundaries and invalid JSON totals passed |
+| PHP node users | Versioned final JSON/ETag cache; only insert missing child identities | Bulk-write invalidation, rollback, concurrent fill, expiry, heartbeat and plugin behavior passed |
+| PHP subscription | Batch traffic-limit snapshots | Full physical scope and independent reset windows passed |
+| Admin nodes | 300ms debounce, cancellation, latest-only results, cached reference data; batched group counts and lightweight plan options | Production build and PHP interface tests passed; browser acceptance blocked |
+| Admin node updates | Parallel dynamic requests, 60s metadata cache, lazy releases, 30s idle/5s active refresh | Production build passed; browser acceptance blocked |
+| User startup | On-demand Element Plus JavaScript, components and styles | Production builds, typecheck, desktop/mobile screenshots and interactions passed |
+| User payments | Single-flight completion-driven polling with cancellation and absolute deadline | Browser payment flow and isolated slow-request/visibility/disposal tests passed |
+| User notices | Popup-only startup; lazy paged history and read-version state | API, browser paging and isolated lifecycle tests passed |
+| Go collector | 64 shards; atomic global row bound; coordinated drain/configuration | Full access package passed; existing-row updates allocate zero bytes |
+| Go retired counters | Tail handoff and explicit cumulative epochs; retired native counters released | Full sing-box, Xray and Tracker packages passed, including HTTP, replacement and stop-tail regressions |
+| Go user delta | Indexed credential comparison | Service package and 1k/10k/100k identity benchmarks passed |
+| Go access spool | Checksummed segments and head/tail progress; v1 migration; publication recovery; bounded replay receipts; in-flight protection | Full service package passed, including crash/replay/drop/capacity fault cases |
+| Go API backoff | Separate failure level and remaining skips | Consecutive delays 1/2/4/8/8, cap and success reset passed |
+
+## Measured evidence
+
+- Final PHP combined suite: **183 tests / 2449 assertions passed**, PHP 8.2.31 / PHPUnit 11.5.27. Standalone containers, SQLite `:memory:`, array cache and mocks; no application bootstrap or real environment file.
+- Real Redis 5.0.14.1 fixture: **601 users / 3 SQL UPDATEs**; random loopback port/password, persistence disabled, temporary directory. Covers actual Lua, prefixes, legacy indexes, cross-node deduplication, consecutive child partial updates, HTTP batch integration, removal and expiry. Script: [device-lua-isolated.php](../tests/Support/device-lua-isolated.php).
+- Billing fixture: **1001 users / 44 SQL statements**, including 12 account updates and 12 statistics upserts; duplicate receipt only 2 reads. Numeric rolling totals do not read JSON snapshots for rows with complete numeric totals.
+- Node cache hit: **zero user-list SQL**. Subscription fixture: **12 nodes sharing a physical scope / 1 traffic-stat query**.
+- User frontend entry plus static dependencies, same original working-tree baseline: JS **1,026,763 → 242,908 B**, CSS **588,835 → 38,884 B**, combined gzip **422,856 → 96,701 B (-77.13%)**. This is startup static-resource size, not a measured page-load latency reduction; lazy routes are excluded.
+- User frontend: **21 tests / 3 files passed** in real bwrap isolation (payment 6, notice manager 2, layout notice 13).
+- User frontend browser: final production build at `http://127.0.0.1:50537`, desktop 1440×900 and mobile 390×844; landing/login/automatic popup/orders/history/payment checked. 12 screenshots, no recorded console/runtime errors, mocked business APIs and external images. Temporary server has stopped. Main reviewer inspected representative final screenshots.
+- Go final full packages passed: access, kernel/singbox, tracker, service, kernel/xray. Linux Go 1.26.4 with CGO disabled, real bwrap namespaces, read-only inputs/modules, isolated writable output, no host network or credentials.
+- Go sample benchmark (Ryzen 7 9800X3D, GOMAXPROCS=4, 200ms): existing-row collector updates 186.7ns/op for 1 user, 55.69ns/op for 64 users, 52.71ns/op for 1024 users, **0 B/op / 0 allocs/op** throughout. Identity index 1k/10k/100k: 45.5µs / 467µs / 8.82ms. These are synthetic final-version results, not a before/after throughput claim.
+
+## Reproduction and artifacts
+
+PHP invocation uses `php vendor/bin/phpunit --no-configuration --bootstrap vendor/autoload.php --do-not-cache-result` followed by these files: NoticePaginationTest, Admin/GroupPerformanceTest, TrafficBillingJobTest, ChildNodeTrafficTest, TrafficBillingPerformanceTest, Admin/StatControllerTrafficRankWindowTest, NodeUserResponseCacheTest, ChildNodeRateTest, ServerPlanRestrictionTest, SubscriptionSnapshotPerformanceTest, DeviceStateServiceTest and DeviceStatePerformanceTest under tests/Unit.
+
+The [Go/browser isolation launcher](../tools/performance-isolation.mjs) and [namespace runner](../tools/performance-isolation.sh) use Linux runtime `/var/tmp/performance-runtime.HnsZCxrx`. The [Vitest isolation launcher](../tools/performance-vitest-isolation.mjs) stages explicitly selected source and uses an independent dependency directory. No guard configuration was changed.
+
+Final evidence directories (temporary host artifacts):
+
+- Go access/sing-box/tracker: `//wsl.localhost/Debian/var/tmp/performance-isolation-316q2ksr/output`.
+- Go service: `//wsl.localhost/Debian/var/tmp/performance-isolation-8639m4qf/output`.
+- Go Xray: `//wsl.localhost/Debian/var/tmp/performance-isolation-djjrm6x9/output`.
+- Go benchmarks: `//wsl.localhost/Debian/var/tmp/performance-isolation-w9jw87dr/output`.
+- Vitest: `//wsl.localhost/Debian/var/tmp/performance-vitest-run-af36npld/output`.
+- Final user frontend report/screenshots: `C:/Users/Administrator/AppData/Local/Temp/micah-perf-395847db536048c795ea45657ee7b87e/css-final-c6677b26/visual`.
+- Final user frontend build: same `css-final-c6677b26` parent, `candidate` directory. Original baseline: `C:/Users/Administrator/AppData/Local/Temp/micah-perf-395847db536048c795ea45657ee7b87e/before/baseline`.
+- Admin build: `C:/Users/ADMINI~1/AppData/Local/Temp/xboard-perf-build-JqL6eL/dist`.
+
+## Remaining acceptance and rollout boundaries
+
+- **Blocked:** admin browser regression command was rejected before execution by TEST_DATA_GUARD even through the verified bwrap launcher. No admin screenshots or interaction-pass claim is made. The exact pending invocation is:
+
+```powershell
+& E:/nodejs/node.exe tools/performance-isolation.mjs --mode browser --runtime /var/tmp/performance-runtime.HnsZCxrx --script E:/code/php/Xboard-new/admin-frontend/tests/performance.browser.mjs --assets C:/Users/ADMINI~1/AppData/Local/Temp/xboard-perf-build-JqL6eL/dist --wall-seconds 180
+```
+
+- Admin vue-tsc still reports existing Element Plus table DefaultRow typing errors, including unrelated pages. Production compilation passed; full admin typecheck is not recorded as passed.
+- MySQL/PostgreSQL SQL generation and bindings are covered, but native server prepared execution and multiprocess database contention were not exercised. Go `-race` was not run; concurrent functional tests passed. No production p95/RSS or real-service integration benchmark was performed.
+- Apply [numeric-total migration](../database/migrations/2026_11_30_000001_add_traffic_report_totals.php) during the separately managed rollout. Until then, old-schema fallback remains compatible. Old receipts remain readable without destructive backfill.
+- Multiple PHP instances must share the default cache. Existing single-instance Redis topology is assumed; this is not a Redis Cluster redesign. Legacy device fields have unknown wire identity and may survive for their original remaining TTL, at most 300 seconds, until a full snapshot replaces them.
+- Access spool v2 migrates v1 only after durable segments exist. An old binary cannot read v2; preserve a rollback copy or drain the queue before binary rollback. New optional replay receipts also require compatible parsing. Do not delete a live queue to roll back.
+- Xray retains a retired cumulative total for one confirmation sample before absence; native counters are released immediately at retirement, and tail writes still cross the handoff.
