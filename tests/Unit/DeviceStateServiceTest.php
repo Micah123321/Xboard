@@ -25,6 +25,17 @@ class DeviceStateServiceTest extends TestCase
         Facade::clearResolvedInstances();
         Facade::setFacadeApplication($container);
         Redis::swap(Mockery::mock());
+        Redis::shouldReceive('pipeline')->andReturnUsing(function ($callback) {
+            $pipe = new class {
+                public array $rows = [];
+                public function hgetall(string $key): void
+                {
+                    $this->rows[] = Redis::hgetall($key);
+                }
+            };
+            $callback($pipe);
+            return $pipe->rows;
+        });
     }
 
     protected function tearDown(): void

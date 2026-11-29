@@ -3,6 +3,7 @@
 namespace App\WebSocket;
 
 use App\Models\Server;
+use InvalidArgumentException;
 use App\Services\DeviceStateService;
 use App\Services\NodeRegistry;
 use App\Services\ServerService;
@@ -40,42 +41,31 @@ class NodeEventHandlers
      * 
      * 数据格式: {"event": "report.devices", "data": {userId: [ip1, ip2, ...], ...}}
      */
-    public static function handleDeviceReport(TcpConnection $conn, int $nodeId, array $data): void
+    public static function handleDeviceReport(TcpConnection $conn, int $nodeId, mixed $data): void
     {
         $service = app(DeviceStateService::class);
 
-        if (isset($data['devices']) && is_array($data['devices'])) {
-            $data = $data['devices'];
-        }
-
-        // Get old data
-        $oldDevices = $service->getNodeDevices($nodeId);
-
-        // Calculate diff
-        $removedUsers = array_diff_key($oldDevices, $data);
-        $newDevices = [];
-
-        foreach ($data as $userId => $ips) {
-            if (is_numeric($userId) && is_array($ips)) {
-                $newDevices[(int) $userId] = $ips;
+        try {
+            if (!is_array($data)) throw new InvalidArgumentException('Invalid device report.');
+            if (array_key_exists('devices', $data)) {
+                $data = $data['devices'];
+                if (!is_array($data)) throw new InvalidArgumentException('Invalid device report.');
+            } else {
+                unset($data['node_id']);
             }
-        }
-
-        // Handle removed users
-        foreach ($removedUsers as $userId => $ips) {
-            $service->removeNodeDevices($nodeId, $userId);
-            $service->notifyUpdate($userId);
-        }
-
-        // Handle new/updated users
-        foreach ($newDevices as $userId => $ips) {
-            $service->setDevices($userId, $nodeId, $ips);
+            $service->setNodeDevices($nodeId, $data, true);
+        } catch (InvalidArgumentException $e) {
+            $conn->send(json_encode([
+                'event' => 'error',
+                'data' => ['message' => $e->getMessage(), 'node_id' => $nodeId],
+            ]));
+            return;
         }
 
         // Mark for push
         Redis::sadd('device:push_pending_nodes', $nodeId);
 
-        Log::debug("[WS] Node#{$nodeId} synced " . count($newDevices) . " users, removed " . count($removedUsers));
+        Log::debug("[WS] Node#{$nodeId} synced " . count($data) . " users");
     }
 
     /**
