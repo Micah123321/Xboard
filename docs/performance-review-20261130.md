@@ -11,8 +11,8 @@ Status: all 15 implementation areas addressed; admin browser acceptance remains 
 | PHP reporting | Nullable numeric raw totals; mutually exclusive legacy fallback | Mixed old/new receipts, exact 24h boundaries and invalid JSON totals passed |
 | PHP node users | Versioned final JSON/ETag cache; only insert missing child identities | Bulk-write invalidation, rollback, concurrent fill, expiry, heartbeat and plugin behavior passed |
 | PHP subscription | Batch traffic-limit snapshots | Full physical scope and independent reset windows passed |
-| Admin nodes | 300ms debounce, cancellation, latest-only results, cached reference data; batched group counts and lightweight plan options | Production build and PHP interface tests passed; browser acceptance blocked |
-| Admin node updates | Parallel dynamic requests, 60s metadata cache, lazy releases, 30s idle/5s active refresh | Production build passed; browser acceptance blocked |
+| Admin nodes | 300ms debounce, cancellation, latest-only results, cached references; fixed delete snapshots, full-list pinning, switch refresh and partial-success handling | Latest production build passed; browser interaction acceptance blocked |
+| Admin node updates | Parallel dynamic requests, 60s metadata cache, lazy releases; queued and in-flight paused tasks use 5s polling, idle uses 30s | Latest production build passed; browser interaction acceptance blocked |
 | User startup | On-demand Element Plus JavaScript, components and styles | Production builds, typecheck, desktop/mobile screenshots and interactions passed |
 | User payments | Single-flight completion-driven polling with cancellation and absolute deadline | Browser payment flow and isolated slow-request/visibility/disposal tests passed |
 | User notices | Popup-only startup; lazy paged history and read-version state | API, browser paging and isolated lifecycle tests passed |
@@ -49,17 +49,15 @@ Final evidence directories (temporary host artifacts):
 - Vitest: `//wsl.localhost/Debian/var/tmp/performance-vitest-run-af36npld/output`.
 - Final user frontend report/screenshots: `C:/Users/Administrator/AppData/Local/Temp/micah-perf-395847db536048c795ea45657ee7b87e/css-final-c6677b26/visual`.
 - Final user frontend build: same `css-final-c6677b26` parent, `candidate` directory. Original baseline: `C:/Users/Administrator/AppData/Local/Temp/micah-perf-395847db536048c795ea45657ee7b87e/before/baseline`.
-- Admin build: `C:/Users/ADMINI~1/AppData/Local/Temp/xboard-perf-build-JqL6eL/dist`.
+- Admin initial build: `C:/Users/ADMINI~1/AppData/Local/Temp/xboard-perf-build-JqL6eL/dist`.
+- Admin latest remediated build: `C:/Users/ADMINI~1/AppData/Local/Temp/xboard-admin-remediated-oo9hg3/dist`.
 
 ## Remaining acceptance and rollout boundaries
 
-- **Blocked:** admin browser regression command was rejected before execution by TEST_DATA_GUARD even through the verified bwrap launcher. No admin screenshots or interaction-pass claim is made. The exact pending invocation is:
+- **Blocked:** the admin browser regression entry was intercepted by TEST_DATA_GUARD before execution, including when invoked through the verified bwrap launcher. No admin screenshot, interaction-pass, or console-clean claim is made. The expanded suite covers delayed/failed full-list references, fixed deletion snapshots, pinned sorting across pages, filtered switch refresh, saved batch changes followed by GFW failure, queued-task polling, task details after leaving a status-filtered result, paused batches with in-flight installation, hidden-tab pause, metadata TTL, lazy releases, desktop/mobile overflow, and console errors. It has not been executed. The latest Vite production build succeeded at the path above.
+- The direct browser command remains blocked; do not retry through a different runner or modify the host guard. Resume browser acceptance only when the host exposes the verified isolation launcher as an approved test entry point.
 
-```powershell
-& E:/nodejs/node.exe tools/performance-isolation.mjs --mode browser --runtime /var/tmp/performance-runtime.HnsZCxrx --script E:/code/php/Xboard-new/admin-frontend/tests/performance.browser.mjs --assets C:/Users/ADMINI~1/AppData/Local/Temp/xboard-perf-build-JqL6eL/dist --wall-seconds 180
-```
-
-- Admin vue-tsc still reports existing Element Plus table DefaultRow typing errors, including unrelated pages. Production compilation passed; full admin typecheck is not recorded as passed.
+- Admin `vue-tsc --noEmit` remains failing on Element Plus table `DefaultRow` typing and unrelated dirty pages; production compilation succeeds. The full typecheck is not recorded as passed.
 - MySQL/PostgreSQL SQL generation and bindings are covered, but native server prepared execution and multiprocess database contention were not exercised. Go `-race` was not run; concurrent functional tests passed. No production p95/RSS or real-service integration benchmark was performed.
 - Apply [numeric-total migration](../database/migrations/2026_11_30_000001_add_traffic_report_totals.php) during the separately managed rollout. Until then, old-schema fallback remains compatible. Old receipts remain readable without destructive backfill.
 - Multiple PHP instances must share the default cache. Existing single-instance Redis topology is assumed; this is not a Redis Cluster redesign. Legacy device fields have unknown wire identity and may survive for their original remaining TTL, at most 300 seconds, until a full snapshot replaces them.
