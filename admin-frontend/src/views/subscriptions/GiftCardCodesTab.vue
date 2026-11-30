@@ -177,9 +177,9 @@ function isCodeToggleDisabled(code: AdminGiftCardCodeItem): boolean {
               {{ getGiftCardCodeStatusMeta(row.status).label }}
             </span>
             <ElSwitch
-              :model-value="isCodeEnabled(row)"
-              :disabled="isCodeToggleDisabled(row)"
-              @change="emit('toggle', row, $event)"
+              :model-value="isCodeEnabled(row as AdminGiftCardCodeItem)"
+              :disabled="isCodeToggleDisabled(row as AdminGiftCardCodeItem)"
+              @change="emit('toggle', row as AdminGiftCardCodeItem, $event)"
             />
           </div>
         </template>
@@ -191,7 +191,7 @@ function isCodeToggleDisabled(code: AdminGiftCardCodeItem): boolean {
         <template #default="{ row }">{{ row.usage_count }} / {{ row.max_usage }}</template>
       </ElTableColumn>
       <ElTableColumn label="可用次数" width="110">
-        <template #default="{ row }">{{ getGiftCardAvailableUsage(row) }}</template>
+        <template #default="{ row }">{{ getGiftCardAvailableUsage(row as AdminGiftCardCodeItem) }}</template>
       </ElTableColumn>
       <ElTableColumn label="创建时间" min-width="180">
         <template #default="{ row }">{{ formatGiftCardDateTime(row.created_at) }}</template>
@@ -199,8 +199,8 @@ function isCodeToggleDisabled(code: AdminGiftCardCodeItem): boolean {
       <ElTableColumn label="操作" width="130" fixed="right">
         <template #default="{ row }">
           <div class="action-group">
-            <ElButton text @click="emit('edit', row)"><ElIcon><EditPen /></ElIcon></ElButton>
-            <ElButton text class="danger-btn" @click="emit('delete', row)"><ElIcon><Delete /></ElIcon></ElButton>
+            <ElButton text @click="emit('edit', row as AdminGiftCardCodeItem)"><ElIcon><EditPen /></ElIcon></ElButton>
+            <ElButton text class="danger-btn" @click="emit('delete', row as AdminGiftCardCodeItem)"><ElIcon><Delete /></ElIcon></ElButton>
           </div>
         </template>
       </ElTableColumn>

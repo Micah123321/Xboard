@@ -51,10 +51,12 @@ const menuItems: MenuItem[] = [
 
 const nodeManagementItems: MenuItem[] = [
   { index: '/nodes', title: '节点管理', icon: Connection },
+  { index: '/flux-entry', title: '入口管理', icon: Share },
   { index: '/access-traffic', title: '节点访问流量', icon: Odometer },
   { index: '/node-groups', title: '权限组管理', icon: Lock },
   { index: '/node-routes', title: '路由管理', icon: Share },
   { index: '/node-updates', title: '节点更新', icon: Box },
+  { index: '/app-updates', title: '应用版本', icon: Box },
   { index: '/node-entry-sync', title: '入口 IP 同步', icon: Connection },
 ]
 

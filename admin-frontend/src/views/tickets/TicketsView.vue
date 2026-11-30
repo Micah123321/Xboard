@@ -265,8 +265,8 @@ onMounted(() => {
         </ElTableColumn>
         <ElTableColumn label="状态" width="110">
           <template #default="{ row }">
-            <ElTag round :type="getTicketStatusMeta(row).type">
-              {{ getTicketStatusMeta(row).label }}
+            <ElTag round :type="getTicketStatusMeta(row as AdminTicketListItem).type">
+              {{ getTicketStatusMeta(row as AdminTicketListItem).label }}
             </ElTag>
           </template>
         </ElTableColumn>
@@ -283,14 +283,14 @@ onMounted(() => {
         <ElTableColumn label="操作" width="134" fixed="right">
           <template #default="{ row }">
             <div class="action-group">
-              <ElButton text class="action-btn" @click="openWorkspace(row)">
+              <ElButton text class="action-btn" @click="openWorkspace(row as AdminTicketListItem)">
                 <ElIcon><View /></ElIcon>
               </ElButton>
               <ElButton
                 text
                 class="action-btn danger-btn"
                 :disabled="row.status === 1"
-                @click="handleCloseFromTable(row)"
+                @click="handleCloseFromTable(row as AdminTicketListItem)"
               >
                 <ElIcon><DataAnalysis /></ElIcon>
               </ElButton>

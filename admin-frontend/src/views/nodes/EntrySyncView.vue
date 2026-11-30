@@ -5,6 +5,9 @@ import PageHeader from '@/components/PageHeader.vue'
 import { getEntrySyncSettings, getEntrySyncStatus, runEntrySync, saveEntrySyncSettings } from '@/api/entrySync'
 import type { EntrySyncAccount, EntrySyncNode, EntrySyncRun, EntrySyncSettings, EntrySyncSettingsPayload, EntrySyncStatus } from '@/types/entrySync'
 
+const serviceUrlExample = 'https://nya.trp.sh'
+const proxyExample = '例如 http://127.0.0.1:10807'
+
 type Action = 'load' | 'save' | 'preview' | 'sync' | 'refresh'
 const form = reactive<Omit<EntrySyncSettings, 'accounts' | 'username' | 'password_set'> & { accounts: EntrySyncAccount[] }>({ enabled: false, base_url: 'https://nya.trp.sh', accounts: [], proxy: '', timeout: 15, server_ids: [], ports: [] })
 const passwords = reactive<Record<string, string>>({})
@@ -211,10 +214,10 @@ onUnmounted(() => { disposed = true; stopPolling() })
           <ElSwitch v-model="form.enabled" aria-label="每 5 分钟自动同步" />
         </div>
         <div class="form-grid">
-          <ElFormItem label="NYA 地址"><ElInput v-model="form.base_url" placeholder="https://nya.trp.sh" /></ElFormItem>
+          <ElFormItem label="NYA 地址"><ElInput v-model="form.base_url" :placeholder="serviceUrlExample" /></ElFormItem>
           <ElFormItem label="请求超时（秒）"><ElInputNumber v-model="form.timeout" :min="1" :max="60" :precision="0" controls-position="right" /></ElFormItem>
           <ElFormItem label="代理地址（可选）" class="full-width">
-            <ElInput v-model="form.proxy" clearable placeholder="例如 http://127.0.0.1:10807" />
+            <ElInput v-model="form.proxy" clearable :placeholder="proxyExample" />
             <p class="field-hint">代理须由后端服务器访问；127.0.0.1 指后端服务器本机。留空表示直连。</p>
           </ElFormItem>
           <section class="accounts-section full-width" aria-labelledby="accounts-title">

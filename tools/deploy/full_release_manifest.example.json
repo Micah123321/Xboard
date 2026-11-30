@@ -1,0 +1,130 @@
+{
+  "schema": 1,
+  "ready": false,
+  "notes": [
+    "EXAMPLE ONLY. ready remains false. Populate verified paths, image IDs, complete inventories and independent review evidence; this example is not a production deployment approval.",
+    "Prebuild src/admin/user offline. Omit secrets, symlinks, hardlinks and generated bootstrap cache. Keep every base vendor tree; composer.json/lock must match and autoload runs without plugins/scripts.",
+    "source_revision is the exact reviewed commit. source_review JSON binds source_revision, complete_source_roots, the complete src files array, its canonical inventory_sha256, decision=approved, reviewed_by and summary. The reviewer must compare the FULL revision inventory, not one sample per root.",
+    "validation JSON binds source_revision, inventory_sha256 of the whole files object, artifact_sha256 for each group inventory, the exact reports list below, decision=approved, reviewed_by and summary. Each nonempty concrete report is pinned by path and SHA256. passed=true alone is never evidence.",
+    "Canonical inventory hashes use SHA256(json.dumps(value,sort_keys=True,separators=(\",\",\":\")).encode()). Reviews are local independent attestations, not a new PKI or CI requirement; the main review session may generate them from actual test results.",
+    "prepare compares every packaged file to its reviewed inventory. Live Env is hashed only; effective Compose mounts/entrypoint/command/user/workdir must already match live containers. Unsupported mount forms require separate review, not guessed defaults.",
+    "Runtime targets and transport options are verified inputs. No nginx root is changed. Enumerate reviewed content-addressed user assets explicitly; only these new assets are retained on rollback.",
+    "Fixed filenames other than index.html must remain byte-identical if already present. Version changed assets first. The full old static tree is archived and checked member-by-member; resources publish before index.html. Rollback removes only this release's new fixed files whose hashes still match.",
+    "Database identity hashes bind configured host/port/socket and actual MySQL hostname/port/database/server_uuid. MariaDB or unavailable server_uuid blocks this driver. Credentials and environment values are never saved in receipts.",
+    "Only the two exact migration paths/hashes are accepted. Existing mode must be non-null varchar(24) default proxy; raw totals must be nullable unsigned bigint default NULL. Partial raw totals are reconciled only after all existing types pass.",
+    "Repeated prepare/backup accepts only a current baseline and fresh valid receipts. Version-1 historical receipts or any cutover journal require a new release ID. Recovery stages remain journaled; stop-only recovery does not read DB/static backups.",
+    "prepare and backup are explicit operations; deploy/rollback additionally require --confirm RELEASE_ID. No database rollback is performed. Runtime/backup/cutover evidence still needs isolated main-session verification."
+  ],
+  "release_id": "full-20261201-review",
+  "project": "REQUIRED_PROJECT",
+  "project_dir": "/REQUIRED_PROJECT_DIRECTORY",
+  "bundle_dir": "/REQUIRED_PRIVATE_BUNDLE_DIRECTORY",
+  "state_dir": "/REQUIRED_PRIVATE_RELEASE_STATE_DIRECTORY",
+  "public_dir": "/root/nginxhome/vue-xboard-theme-micah",
+  "compose_base": "compose.yaml",
+  "compose_override": "compose.override.yaml",
+  "compose_base_sha256": "REQUIRED_SHA256",
+  "compose_override_sha256": "REQUIRED_SHA256",
+  "command_timeout_seconds": 600,
+  "backup_max_age_seconds": 3600,
+  "dump_extra_options": [],
+  "complete_source_roots": [
+    "app",
+    "config",
+    "routes",
+    "database",
+    "resources"
+  ],
+  "services": {
+    "web": {
+      "expected_image_id": "sha256:REQUIRED_WEB_IMAGE_ID",
+      "target": "/REQUIRED_WEB_DESTINATION",
+      "admin_target": "/REQUIRED_PHP_ROOT/public/REQUIRED_ADMIN_PATH"
+    },
+    "horizon": {
+      "expected_image_id": "sha256:REQUIRED_HORIZON_IMAGE_ID",
+      "target": "/REQUIRED_HORIZON_DESTINATION",
+      "admin_target": "/REQUIRED_PHP_ROOT/public/REQUIRED_ADMIN_PATH"
+    },
+    "scheduler": {
+      "expected_image_id": "sha256:REQUIRED_SCHEDULER_IMAGE_ID",
+      "target": "/REQUIRED_SCHEDULER_DESTINATION",
+      "admin_target": "/REQUIRED_PHP_ROOT/public/REQUIRED_ADMIN_PATH"
+    },
+    "ws-server": {
+      "expected_image_id": "sha256:REQUIRED_WS_SERVER_IMAGE_ID",
+      "target": "/REQUIRED_WS_SERVER_DESTINATION",
+      "admin_target": "/REQUIRED_PHP_ROOT/public/REQUIRED_ADMIN_PATH"
+    },
+    "admin": {
+      "expected_image_id": "sha256:REQUIRED_ADMIN_IMAGE_ID",
+      "target": "/REQUIRED_ADMIN_DESTINATION"
+    },
+    "user": {
+      "expected_image_id": "sha256:REQUIRED_USER_IMAGE_ID",
+      "target": "/REQUIRED_USER_DESTINATION"
+    }
+  },
+  "migrations": [
+    "2026_11_14_000001_add_traffic_limit_accounting_mode.php",
+    "2026_11_30_000001_add_traffic_report_totals.php"
+  ],
+  "validation": {
+    "path": "validation.json",
+    "sha256": "REQUIRED_VALIDATION_RECEIPT_SHA256",
+    "reports": [
+      {
+        "path": "test-report.txt",
+        "sha256": "REQUIRED_ACTUAL_TEST_REPORT_SHA256"
+      }
+    ]
+  },
+  "files": {
+    "src": [
+      {
+        "path": "app/REPLACE_WITH_EXACT_COMPLETE_INVENTORY.php",
+        "sha256": "REQUIRED_SHA256",
+        "size": 0,
+        "mode": 420
+      }
+    ],
+    "admin": [
+      {
+        "path": "index.html",
+        "sha256": "REQUIRED_ADMIN_INDEX_SHA256",
+        "size": 0,
+        "mode": 420
+      }
+    ],
+    "user": [
+      {
+        "path": "index.html",
+        "sha256": "REQUIRED_USER_INDEX_SHA256",
+        "size": 0,
+        "mode": 420
+      }
+    ]
+  },
+  "health": {
+    "web": {
+      "url": "http://127.0.0.1:7001/api/v1/guest/comm/config"
+    },
+    "admin": {
+      "url": "http://127.0.0.1:7002/REQUIRED_INDEX_PATH",
+      "sha256": "REQUIRED_ADMIN_INDEX_SHA256"
+    },
+    "user": {
+      "url": "http://127.0.0.1:7003/REQUIRED_INDEX_PATH",
+      "sha256": "REQUIRED_USER_INDEX_SHA256"
+    }
+  },
+  "source_revision": "REQUIRED_EXACT_REVIEWED_COMMIT_SHA",
+  "source_review": {
+    "path": "source-review.json",
+    "sha256": "REQUIRED_INDEPENDENT_SOURCE_REVIEW_SHA256"
+  },
+  "static_policy": {
+    "fixed_file_strategy": "require-unchanged",
+    "content_addressed_paths": []
+  }
+}

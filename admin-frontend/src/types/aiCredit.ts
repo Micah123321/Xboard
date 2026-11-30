@@ -5,6 +5,8 @@ export interface AiCreditSettings {
   site_url: string
   pricing_url: string
   transparency_url: string
+  max_amount_usd?: string
+  one_time_per_account?: boolean
   rate_usd_per_gb: string
   min_paid_cents: number
   include_balance: boolean

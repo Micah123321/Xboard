@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "purpose": "Review requests for full-source release verification; does not alter host guard configuration",
+  "workspace": "E:/code/php/Xboard-new",
+  "runtime": "/var/tmp/performance-runtime.HnsZCxrx",
+  "adminAssets": "C:/Users/Administrator/AppData/Local/Temp/xboard-types-9fae91e4d67c4cfaaa9ccce95083d74d/bundle-manifest",
+  "previousAdminAssets": "C:/Users/Administrator/AppData/Local/Temp/xboard-types-9fae91e4d67c4cfaaa9ccce95083d74d/bundle",
+  "browserScripts": [
+    "E:/code/php/Xboard-new/admin-frontend/tests/performance.browser.mjs",
+    "E:/code/php/Xboard-new/admin-frontend/tests/ai-credit.browser.mjs",
+    "E:/code/php/Xboard-new/admin-frontend/tests/flux-entry.browser.mjs",
+    "E:/code/php/Xboard-new/admin-frontend/tests/node-batch-edit.browser.mjs",
+    "E:/code/php/Xboard-new/admin-frontend/tests/node-traffic-accounting.browser.mjs",
+    "E:/code/vue/vue-xboard-theme-micah/scripts/verify-performance.mjs",
+    "E:/code/vue/vue-xboard-theme-micah/scripts/verify-ai-credit.mjs",
+    "E:/code/vue/vue-xboard-theme-micah/scripts/verify-activities.mjs",
+    "E:/code/vue/vue-xboard-theme-micah/scripts/verify-ai-topup.mjs"
+  ],
+  "userAssets": "C:/Users/Administrator/AppData/Local/Temp/micah-source-build-58ff64f80e9e40a0a046e9b19b739b59/snapshot/dist",
+  "commerceAssets": "C:/Users/Administrator/AppData/Local/Temp/micah-source-build-58ff64f80e9e40a0a046e9b19b739b59/snapshot/dist-app",
+  "nodeUnitEntries": [
+    "E:/code/php/Xboard-new/admin-frontend/src/views/app-updates/AppUpdatesView.test.mjs"
+  ],
+  "vitestSource": "E:/code/vue/vue-xboard-theme-micah",
+  "vitestEntries": [
+    "src/app-commerce/__tests__/ai.spec.ts",
+    "src/app-commerce/__tests__/bridge.spec.ts",
+    "src/app-commerce/__tests__/commerce.spec.ts",
+    "src/app-commerce/__tests__/community.spec.ts",
+    "src/app-commerce/__tests__/content.spec.ts",
+    "src/app-commerce/__tests__/shared.spec.ts"
+  ],
+  "goSource": "E:/code/go/mi-node",
+  "goPackages": [
+    "./internal/controlplane",
+    "./internal/model",
+    "./internal/trafficlimit",
+    "./internal/updateagent",
+    "./internal/service",
+    "./cmd/mi-node",
+    "./cmd/xbctl",
+    "./scripts"
+  ],
+  "pythonIsolationBlocker": {
+    "entry": "C:/Users/Administrator/.dsh/.agent-presets/helloagents/scripts/isolated_test.py",
+    "project": "C:/Users/Administrator/AppData/Local/Temp/xboard-release-python-review-20261201",
+    "test": "tests/Deployment/test_full_release.py",
+    "observed": "The reviewed launcher starts, but Windows descriptor resolution rejects os.fdopen on a freshly created temporary file: BLOCKED open: unresolved file descriptor. No production operation executes.",
+    "required": "Repair or formally configure the isolation entry to resolve its own temporary file descriptors without relaxing filesystem/network boundaries; rerun the same synthetic snapshot test after repair."
+  },
+  "requirements": [
+    "Keep bwrap unshare-all, no real network, no production mounts or inherited credentials",
+    "Stage explicit Go source and reviewed resources; do not simply widen original five-package allowlist",
+    "Browser assets read-only; synthetic API routes; output only in new isolated temporary directory",
+    "Current browser command rejected with TEST_DATA_GUARD semantic-v2 REVIEW_ARGUMENT_MISMATCH; do not rename assets to bypass",
+    "Current Go runner rejected new selection before starting bwrap; use a reviewed project profile or formally updated runner registration"
+  ],
+  "exampleBlockedCommand": "E:/nodejs/node.exe tools/performance-isolation.mjs --mode browser --runtime /var/tmp/performance-runtime.HnsZCxrx --script E:/code/php/Xboard-new/admin-frontend/tests/performance.browser.mjs --assets C:/Users/Administrator/AppData/Local/Temp/xboard-types-9fae91e4d67c4cfaaa9ccce95083d74d/bundle --wall-seconds 180"
+}

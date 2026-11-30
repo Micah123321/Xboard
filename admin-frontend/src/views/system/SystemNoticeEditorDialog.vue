@@ -13,6 +13,8 @@ import {
   type NoticeFormModel,
 } from '@/utils/notices'
 
+const coverUrlExample = 'https://example.com/cover.png'
+
 const props = defineProps<{
   visible: boolean
   mode: 'create' | 'edit'
@@ -217,7 +219,7 @@ watch(
           <ElFormItem label="公告背景" prop="imgUrl" class="is-full">
             <ElInput
               v-model="form.imgUrl"
-              placeholder="https://example.com/cover.png"
+              :placeholder="coverUrlExample"
               clearable
             />
           </ElFormItem>

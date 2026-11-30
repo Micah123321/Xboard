@@ -16,7 +16,14 @@ class PlanController extends Controller
 {
     public function fetch(Request $request)
     {
-        $plans = Plan::orderBy('sort', 'ASC')
+        $query = Plan::orderBy('sort', 'ASC');
+        if ($request->input('view') === 'options') {
+            return $this->success($query->get([
+                'id', 'name', 'show', 'renew', 'sell', 'sort', 'created_at', 'updated_at',
+            ]));
+        }
+
+        $plans = $query
             ->with([
                 'group:id,name'
             ])

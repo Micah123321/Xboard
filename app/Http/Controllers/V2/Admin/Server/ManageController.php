@@ -9,6 +9,7 @@ use App\Models\Server;
 use App\Models\ServerGroup;
 use App\Models\StatServer;
 use App\Services\ServerAutoOnlineService;
+use App\Services\ServerEntryPointService;
 use App\Services\ServerGfwCheckService;
 use App\Services\ServerParentVisibilityService;
 use App\Services\ServerReconnectCooldownService;
@@ -815,6 +816,9 @@ class ManageController extends Controller
         $params = $request->validate([
             'ids' => 'required|array',
             'ids.*' => 'integer',
+            'child_rate_enabled' => 'sometimes|boolean',
+            'entry_points_enabled' => 'sometimes|boolean',
+            'tcp_check_enabled' => 'sometimes|boolean',
             'show' => 'nullable|integer|in:0,1',
             'auto_online' => 'nullable|boolean',
             'auto_online_cooldown_enabled' => 'nullable|boolean',
@@ -841,6 +845,11 @@ class ManageController extends Controller
         }
 
         $update = [];
+        foreach (['child_rate_enabled', 'entry_points_enabled', 'tcp_check_enabled'] as $field) {
+            if (array_key_exists($field, $params)) {
+                $update[$field] = (bool) $params[$field];
+            }
+        }
         if (array_key_exists('show', $params) && $params['show'] !== null) {
             $update['show'] = (int) $params['show'];
             $update['gfw_auto_hidden'] = false;
@@ -890,20 +899,79 @@ class ManageController extends Controller
                 foreach ($servers as $server) {
                     $serverUpdate = $update;
                     $this->normalizeAutoOnlineCooldown($serverUpdate, (bool) $server->auto_online);
-                    $server->update($serverUpdate);
+                    if (array_key_exists('tcp_check_enabled', $serverUpdate)) {
+                        $this->normalizeTcpCheck($serverUpdate, (int) ($server->parent_id ?? 0));
+                    }
+                    $server->fill($serverUpdate);
+                    if ($server->entry_points_enabled
+                        && (array_key_exists('entry_points_enabled', $update) || array_key_exists('host', $update))) {
+                        $this->validateBatchEntryPoints($server);
+                    }
+                }
+                foreach ($servers as $server) {
+                    try {
+                        $server->save();
+                    } catch (\Illuminate\Validation\ValidationException $e) {
+                        throw \Illuminate\Validation\ValidationException::withMessages(
+                            collect($e->errors())->map(fn (array $messages) => array_map(
+                                fn (string $message) => "节点 {$server->id}：{$message}",
+                                $messages
+                            ))->all()
+                        );
+                    }
                 }
             });
             $servers->each(function (Server $server) {
                 $freshServer = $server->fresh();
                 if ($freshServer) {
                     $this->resetReconnectCooldownIfDisabled($freshServer);
-                    $this->syncAutoOnlineIfEnabled($freshServer);
+                    if ((bool) $freshServer->tcp_check_enabled) {
+                        app(ServerTcpCheckService::class)->syncServer($freshServer);
+                    } else {
+                        $this->syncAutoOnlineIfEnabled($freshServer);
+                    }
                 }
             });
             return $this->success(true);
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            throw $e;
         } catch (\Exception $e) {
             Log::error($e);
             return $this->fail([500, '批量更新失败']);
+        }
+    }
+
+    private function validateBatchEntryPoints(Server $server): void
+    {
+        $fail = function (string $field, string $message) use ($server): void {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                $field => "节点 {$server->id}：{$message}",
+            ]);
+        };
+        if (!is_string($server->host) || !ServerEntryPointService::validHost($server->host)) {
+            $fail('host', '随机入口的主地址请填写域名或 IP');
+        }
+        if (!ServerEntryPointService::validPort($server->port)) {
+            $fail('port', '随机入口的主连接端口需为 1-65535 的单个整数');
+        }
+        $entries = $server->entry_points;
+        if (!is_array($entries) || !$entries || !array_is_list($entries)
+            || count($entries) > ServerEntryPointService::MAX_EXTRA_ENTRIES) {
+            $fail('entry_points', '开启随机入口后，请配置 1-20 个有效额外入口');
+        }
+        $seen = [json_encode([ServerEntryPointService::normalizeHost($server->host), (int) $server->port]) => true];
+        foreach ($entries as $index => $entry) {
+            if (!is_array($entry) || array_diff(array_keys($entry), ['host', 'port'])
+                || !is_string($entry['host'] ?? null) || strlen($entry['host']) > 255
+                || !ServerEntryPointService::validHost($entry['host'])
+                || !ServerEntryPointService::validPort($entry['port'] ?? null)) {
+                $fail("entry_points.{$index}", '入口地址需为域名或 IP，端口需为 1-65535 的单个整数');
+            }
+            $key = json_encode([ServerEntryPointService::normalizeHost($entry['host']), (int) $entry['port']]);
+            if (isset($seen[$key])) {
+                $fail("entry_points.{$index}.host", '入口地址与连接端口组合重复');
+            }
+            $seen[$key] = true;
         }
     }
 

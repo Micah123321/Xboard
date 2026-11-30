@@ -75,9 +75,9 @@ import type {
   TrafficRankResponse,
 } from '@/types/api'
 
-function unwrap<T>(url: string, params?: Record<string, unknown>): Promise<ApiResponse<T>> {
+function unwrap<T>(url: string, params?: Record<string, unknown>, signal?: AbortSignal): Promise<ApiResponse<T>> {
   return adminClient
-    .get<ApiResponse<T>>(url, { params })
+    .get<ApiResponse<T>>(url, { params, signal })
     .then((res) => res.data)
 }
 
@@ -162,8 +162,8 @@ export function getHorizonFailedJobs(params: {
     .then((res) => res.data)
 }
 
-export function fetchSubscriptionLabels(): Promise<ApiResponse<AdminSubscriptionLabel[]>> {
-  return unwrap<AdminSubscriptionLabel[]>('/subscription-label/fetch')
+export function fetchSubscriptionLabels(signal?: AbortSignal): Promise<ApiResponse<AdminSubscriptionLabel[]>> {
+  return unwrap<AdminSubscriptionLabel[]>('/subscription-label/fetch', undefined, signal)
 }
 
 export function saveSubscriptionLabel(payload: AdminSubscriptionLabelSavePayload): Promise<ApiResponse<AdminSubscriptionLabel>> {
@@ -184,6 +184,10 @@ export function saveSubscribePolicy(payload: AdminSubscribePolicySavePayload): P
 
 export function getPlans(): Promise<ApiResponse<AdminPlanListItem[]>> {
   return unwrap<AdminPlanListItem[]>('/plan/fetch')
+}
+
+export function getPlanOptions(signal?: AbortSignal): Promise<ApiResponse<AdminPlanListItem[]>> {
+  return unwrap<AdminPlanListItem[]>('/plan/fetch', { view: 'options' }, signal)
 }
 
 export function fetchOrders(params: AdminOrderFetchParams): Promise<AdminPaginationResult<AdminOrderListItem>> {
@@ -533,8 +537,8 @@ export function sortPlans(ids: number[]): Promise<ApiResponse<boolean>> {
   return unwrapPost<boolean>('/plan/sort', { ids })
 }
 
-export function getServerGroups(): Promise<ApiResponse<AdminServerGroupItem[]>> {
-  return unwrap<AdminServerGroupItem[]>('/server/group/fetch')
+export function getServerGroups(signal?: AbortSignal): Promise<ApiResponse<AdminServerGroupItem[]>> {
+  return unwrap<AdminServerGroupItem[]>('/server/group/fetch', undefined, signal)
 }
 
 export function saveServerGroup(payload: AdminServerGroupSavePayload): Promise<ApiResponse<boolean>> {
@@ -562,18 +566,18 @@ export function fetchNodesPaginated(params: {
   gfw?: 'normal' | 'blocked' | 'partial' | 'failed' | 'unchecked' | 'checking' | 'inherited'
   sort_field?: 'id' | 'show' | 'gfw' | 'autoOnline' | 'name' | 'address' | 'online' | 'rate' | 'groups'
   sort_direction?: 'top' | 'bottom'
-} = {}): Promise<AdminNodePaginationResult> {
+} = {}, signal?: AbortSignal): Promise<AdminNodePaginationResult> {
   return adminClient
-    .get<AdminNodePaginationResult>('/server/manage/getNodesPaginated', { params })
+    .get<AdminNodePaginationResult>('/server/manage/getNodesPaginated', { params, signal })
     .then((res) => res.data)
 }
 
-export function fetchAllNodes(): Promise<ApiResponse<AdminNodeItem[]>> {
-  return unwrap<AdminNodeItem[]>('/server/manage/getAllNodes')
+export function fetchAllNodes(signal?: AbortSignal): Promise<ApiResponse<AdminNodeItem[]>> {
+  return unwrap<AdminNodeItem[]>('/server/manage/getAllNodes', undefined, signal)
 }
 
-export function fetchNodeRoutes(): Promise<ApiResponse<AdminNodeRouteItem[]>> {
-  return unwrap<AdminNodeRouteItem[]>('/server/route/fetch')
+export function fetchNodeRoutes(signal?: AbortSignal): Promise<ApiResponse<AdminNodeRouteItem[]>> {
+  return unwrap<AdminNodeRouteItem[]>('/server/route/fetch', undefined, signal)
 }
 
 export function saveNodeRoute(payload: AdminNodeRouteSavePayload): Promise<ApiResponse<boolean>> {

@@ -247,7 +247,7 @@ onMounted(() => {
             <ElSwitch
               :model-value="Boolean(row.enable)"
               :loading="isToggleLoading(row.id)"
-              @change="handleToggle(row, $event)"
+              @change="handleToggle(row as AdminPaymentListItem, $event)"
             />
           </template>
         </ElTableColumn>
@@ -289,10 +289,10 @@ onMounted(() => {
         <ElTableColumn label="操作" width="108" fixed="right">
           <template #default="{ row }">
             <div class="action-group">
-              <ElButton text class="action-btn" @click="openEditDrawer(row)">
+              <ElButton text class="action-btn" @click="openEditDrawer(row as AdminPaymentListItem)">
                 <ElIcon><EditPen /></ElIcon>
               </ElButton>
-              <ElButton text class="action-btn danger-btn" @click="handleDelete(row)">
+              <ElButton text class="action-btn danger-btn" @click="handleDelete(row as AdminPaymentListItem)">
                 <ElIcon><Delete /></ElIcon>
               </ElButton>
             </div>

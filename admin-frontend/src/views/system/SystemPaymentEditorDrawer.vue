@@ -16,6 +16,9 @@ import {
   type PaymentFormModel,
 } from '@/utils/payments'
 
+const iconUrlExample = 'https://cdn.example.com/payment.png'
+const notifyUrlExample = 'https://pay.example.com'
+
 const props = defineProps<{
   visible: boolean
   mode: 'create' | 'edit'
@@ -251,7 +254,7 @@ watch(
           </ElFormItem>
 
           <ElFormItem label="图标URL">
-            <ElInput v-model="form.icon" placeholder="https://cdn.example.com/payment.png" />
+            <ElInput v-model="form.icon" :placeholder="iconUrlExample" />
             <div v-if="iconPreview" class="icon-preview">
               <img :src="iconPreview" alt="支付图标预览" />
               <span>图标预览</span>
@@ -259,7 +262,7 @@ watch(
           </ElFormItem>
 
           <ElFormItem label="通知域名" prop="notifyDomain">
-            <ElInput v-model="form.notifyDomain" placeholder="https://pay.example.com" />
+            <ElInput v-model="form.notifyDomain" :placeholder="notifyUrlExample" />
             <p class="field-helper">仅填写通知域名与协议，实际回调路径会由后端自动拼接。</p>
           </ElFormItem>
 

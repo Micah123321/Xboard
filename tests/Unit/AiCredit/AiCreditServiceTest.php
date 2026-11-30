@@ -82,6 +82,7 @@ class AiCreditServiceTest extends TestCase
             $table->integer('paid_at')->nullable(); $table->integer('created_at'); $table->integer('updated_at');
         });
         (require __DIR__ . '/../../../database/migrations/2026_10_25_000001_create_ai_credit_tables.php')->up();
+        (require __DIR__ . '/../../../database/migrations/2026_11_06_000001_create_ai_credit_account_claims.php')->up();
         $this->client = new FakeAiCreditClient(); $this->service = new AiCreditService($this->client);
         $this->plan = Plan::create(['name' => '200GB', 'transfer_enable' => 200]);
         $this->user = User::create(['email' => 'fixture@example.test', 'plan_id' => $this->plan->id, 'expired_at' => time() + 86400]);
@@ -142,20 +143,18 @@ class AiCreditServiceTest extends TestCase
         $service->open(); self::assertSame(2, AiCreditGrant::count());
     }
 
-    public function test_recreating_local_qualification_reuses_the_same_upstream_business_key(): void
+    public function test_deleting_a_grant_does_not_reset_the_account_claim_limit(): void
     {
         $order = $this->order(); $grant = $this->service->onOrderCompleted($order, $this->plan);
-        $ref = $grant->external_ref; $code = $this->service->claim($grant->id, $this->user)['code'];
+        $this->service->claim($grant->id, $this->user);
         $grant->delete();
-        $rebuilt = $this->service->onOrderCompleted($order, $this->plan);
-        self::assertSame($ref, $rebuilt->external_ref);
-        self::assertSame($code, $this->service->claim($rebuilt->id, $this->user)['code']);
+        self::assertNull($this->service->onOrderCompleted($order, $this->plan));
         self::assertSame(1, $this->client->created);
     }
 
     public function test_gift_amounts_and_rounding_use_integer_money(): void
     {
-        foreach ([200 => '10.00', 500 => '25.00', 1000 => '50.00', 3000 => '150.00', 8000 => '400.00'] as $gb => $value) {
+        foreach ([200 => '10.00', 500 => '25.00', 1000 => '50.00', 3000 => '50.00', 8000 => '50.00'] as $gb => $value) {
             self::assertSame($value, AiCreditPolicy::money(AiCreditPolicy::amountCents($gb, '0.05')));
         }
         self::assertSame(1, AiCreditPolicy::amountCents(1, '0.005'));
@@ -269,9 +268,9 @@ class AiCreditServiceTest extends TestCase
         $this->allowLegacy($after);
         $this->user->update(['expired_at' => time() - 1]);
         $preview = $this->service->legacyPreview();
-        self::assertSame([$boundary->id, $after->id], array_column($preview['records'], 'order_id'));
-        self::assertSame(['order', 'order'], array_column($preview['records'], 'source'));
-        self::assertSame(2, $this->service->prepareHistorical($this->user));
+        self::assertSame([$after->id], array_column($preview['records'], 'order_id'));
+        self::assertSame(['order'], array_column($preview['records'], 'source'));
+        self::assertSame(1, $this->service->prepareHistorical($this->user));
         self::assertSame(0, $this->service->prepareHistorical($this->user));
         self::assertFalse(AiCreditGrant::where('order_id', $before->id)->exists());
     }
@@ -311,9 +310,7 @@ class AiCreditServiceTest extends TestCase
         $ids = array_column($preview['records'], 'order_id');
         self::assertNotContains($downgrade->id, $ids); self::assertNotContains($lateral->id, $ids); self::assertNotContains($unknown->id, $ids);
         self::assertContains($upgrade->id, $ids);
-        self::assertSame(3, $preview['eligible_count']);
-        self::assertSame(1, $this->service->backfill(1)['created']);
-        self::assertSame(1, $this->service->backfill(1)['created']);
+        self::assertSame(1, $preview['eligible_count']);
         self::assertSame(1, $this->service->backfill(1)['created']);
         self::assertSame(0, $this->service->backfill(1)['created']);
         self::assertSame(2500, AiCreditGrant::where('order_id', $upgrade->id)->value('amount_usd_cents'));
@@ -325,27 +322,26 @@ class AiCreditServiceTest extends TestCase
         $first = $this->order(['paid_at' => $since + 100]);
         $latest = $this->order(['paid_at' => $since + 200, 'type' => Order::TYPE_RENEWAL]);
         $this->allowLegacy($latest);
-        self::assertSame(2, $this->service->prepareHistorical($this->user));
+        self::assertSame(1, $this->service->prepareHistorical($this->user));
         self::assertNull($this->service->prepareLegacy($this->user));
         self::assertSame(0, $this->service->backfill(200)['created']);
-        self::assertSame(2, AiCreditGrant::count());
+        self::assertSame(1, AiCreditGrant::count());
         self::assertSame(0, AiCreditGrant::whereNotNull('legacy_user_id')->count());
     }
 
-    public function test_backfill_batch_limit_applies_to_orders_even_for_the_same_user(): void
+    public function test_backfill_preview_and_batch_budget_count_each_account_once(): void
     {
         $since = AiCreditService::ordersSinceAt();
         $first = $this->order(['paid_at' => $since + 10]);
-        $second = $this->order(['paid_at' => $since + 20, 'type' => Order::TYPE_RENEWAL]);
+        $this->order(['paid_at' => $since + 20, 'type' => Order::TYPE_RENEWAL]);
         $third = $this->order(['paid_at' => $since + 30, 'type' => Order::TYPE_RENEWAL]);
         $this->allowLegacy($third);
-        $batch = $this->service->backfill(1);
-        self::assertSame(['created' => 1, 'skipped' => 0, 'has_more' => true], $batch);
-        self::assertSame([$first->id], AiCreditGrant::pluck('order_id')->all());
-        self::assertSame(1, $this->service->backfill(1)['created']);
-        self::assertSame(1, $this->service->backfill(1)['created']);
+        self::assertSame(1, $this->service->legacyPreview()['eligible_count']);
+        self::assertSame(['created' => 1, 'skipped' => 0, 'has_more' => false], $this->service->backfill(1));
+        self::assertSame([$third->id], AiCreditGrant::pluck('order_id')->all());
+        $this->service->claim(AiCreditGrant::first()->id, $this->user);
         self::assertSame(0, $this->service->backfill(1)['created']);
-        self::assertSame(3, AiCreditGrant::count());
+        self::assertSame(1, AiCreditGrant::count());
     }
 
     public function test_recent_window_still_excludes_free_manual_reset_and_threshold_orders(): void
@@ -367,8 +363,8 @@ class AiCreditServiceTest extends TestCase
         $other = User::create(['email' => 'private-recent@example.test']);
         $last = $this->order(['user_id' => $other->id, 'paid_at' => $since + 200]);
         $this->allowLegacy($last);
-        self::assertSame(2, $this->service->prepareHistorical($this->user, 2));
         self::assertSame(1, $this->service->prepareHistorical($this->user, 2));
+        self::assertSame(0, $this->service->prepareHistorical($this->user, 2));
         self::assertSame(0, AiCreditGrant::where('user_id', $other->id)->count());
         self::assertSame(1, $this->service->prepareHistorical($other));
     }
@@ -478,11 +474,18 @@ class AiCreditServiceTest extends TestCase
         self::assertSame(0, $this->client->posts);
     }
 
+    private function independentGrant(): array
+    {
+        $user = User::create(['email' => 'independent-' . bin2hex(random_bytes(5)) . '@example.test', 'plan_id' => $this->plan->id, 'expired_at' => time() + 86400]);
+        $grant = $this->grant(['user_id' => $user->id]);
+        return [$user, $grant];
+    }
+
     public function test_paused_activity_keeps_existing_codes_and_stops_new_issuance(): void
     {
         $issued = $this->grant(); $code = $this->service->claim($issued->id, $this->user)['code'];
-        $pending = $this->grant(); $this->client->failBeforeIssue = true;
-        $this->service->claim($pending->id, $this->user); $posts = $this->client->posts;
+        [$pendingUser, $pending] = $this->independentGrant(); $this->client->failBeforeIssue = true;
+        $this->service->claim($pending->id, $pendingUser); $posts = $this->client->posts;
         $this->client->failBeforeIssue = false; $this->enable(['enabled' => false]);
         AiCreditGrant::whereKey($pending->id)->update(['next_attempt_at' => time() - 1]);
         $this->service->reconcile($pending->id); self::assertSame($posts, $this->client->posts);
@@ -494,9 +497,9 @@ class AiCreditServiceTest extends TestCase
         $grant = $this->grant(); $this->service->claim($grant->id, $this->user);
         $this->client->records[$grant->external_ref]['status'] = 'used';
         self::assertSame('redeemed', $this->service->detail($grant->id, $this->user)['status']);
-        $other = $this->grant(); $this->service->claim($other->id, $this->user);
+        [$otherUser, $other] = $this->independentGrant(); $this->service->claim($other->id, $otherUser);
         $this->client->records[$other->external_ref]['status'] = 'expired';
-        self::assertSame('revoked', $this->service->detail($other->id, $this->user)['status']);
+        self::assertSame('revoked', $this->service->detail($other->id, $otherUser)['status']);
         self::assertSame(2, $this->client->posts);
     }
 
@@ -514,7 +517,7 @@ class AiCreditServiceTest extends TestCase
         self::assertSame('revoked', $this->service->revoke($grant->id, 'Fixture revocation')['status']);
         self::assertSame('expired', $this->client->records[$grant->external_ref]['status']);
         self::assertArrayNotHasKey('code', $this->service->detail($grant->id, $this->user));
-        $other = $this->grant(); $this->service->claim($other->id, $this->user);
+        [$otherUser, $other] = $this->independentGrant(); $this->service->claim($other->id, $otherUser);
         $this->client->records[$other->external_ref]['status'] = 'used';
         try { $this->service->revoke($other->id, 'Fixture revocation'); self::fail('Used codes must not be expired.'); }
         catch (ApiException $e) { self::assertSame(409, $e->getCode()); }
@@ -526,7 +529,7 @@ class AiCreditServiceTest extends TestCase
     {
         $stuck = [];
         for ($i = 0; $i < 20; $i++) {
-            $grant = $this->grant(); $stuck[] = $grant->id;
+            [$stuckUser, $grant] = $this->independentGrant(); $stuck[] = $grant->id;
             $grant->update(['status' => 'reconciling', 'bridge_url' => 'https://old.example.test', 'next_attempt_at' => time() - 1]);
         }
         $next = $this->grant();
@@ -570,6 +573,175 @@ class AiCreditServiceTest extends TestCase
         self::assertSame(1, $this->service->userRecords($this->user, 1, 20, 'history', 'issued')['total']);
         $other = User::create(['email' => 'private@example.test']);
         self::assertSame(0, $this->service->userRecords($other)['total']);
+    }
+
+    public function test_account_can_issue_one_code_and_all_other_candidates_are_closed(): void
+    {
+        $first = $this->grant(); $second = $this->grant(['type' => Order::TYPE_RENEWAL]);
+        $this->plan->update(['transfer_enable' => 8000]);
+        $capped = $this->grant(['type' => Order::TYPE_RENEWAL]);
+        self::assertSame(5000, $capped->amount_usd_cents);
+        $issued = $this->service->claim($capped->id, $this->user);
+        self::assertSame('50.00', $issued['amount_usd']); self::assertSame('issued', $issued['status']);
+        self::assertSame('revoked', $this->service->claim($first->id, $this->user)['status']);
+        self::assertSame('revoked', $this->service->claim($second->id, $this->user)['status']);
+        self::assertSame($issued['code'], $this->service->claim($capped->id, $this->user)['code']);
+        self::assertSame(1, $this->client->posts); self::assertSame(1, $this->client->created);
+        self::assertNull($this->service->onOrderCompleted($this->order(['type' => Order::TYPE_RENEWAL]), $this->plan));
+        $overview = $this->service->overview($this->user);
+        self::assertTrue($overview['account_claimed']); self::assertTrue($overview['one_time_per_account']);
+        self::assertSame('50.00', $overview['max_amount_usd']); self::assertSame('0.00', $overview['eligible_amount_usd']);
+        self::assertSame(0, $this->service->prepareHistorical($this->user));
+    }
+
+    public function test_cap_applies_to_plan_cards_snapshot_and_legacy_preview(): void
+    {
+        $this->plan->update(['transfer_enable' => 8000]);
+        self::assertSame('50.00', $this->service->planBenefit($this->plan)['amount_usd']);
+        $order = $this->order(['paid_at' => AiCreditService::ordersSinceAt() + 100]);
+        $this->allowLegacy($order);
+        self::assertSame('50.00', $this->service->legacyPreview()['total_amount_usd']);
+        self::assertSame('50.00', $this->service->legacyPreview()['records'][0]['amount_usd']);
+        $grant = $this->service->onOrderCompleted($order, $this->plan);
+        self::assertSame(5000, $grant->amount_usd_cents);
+        self::assertSame('50.00', $grant->policy_snapshot['max_amount_usd']);
+        self::assertSame(4995, AiCreditPolicy::amountCents(999, '0.05'));
+        self::assertSame(5000, AiCreditPolicy::amountCents(1001, '0.05'));
+        self::assertSame(5000, AiCreditPolicy::amountCents(1000, '1'));
+    }
+
+    public function test_expiring_the_only_code_never_releases_account_claim(): void
+    {
+        $grant = $this->grant(); $this->service->claim($grant->id, $this->user);
+        $this->service->revoke($grant->id, 'Fixture expiry');
+        self::assertNull($this->service->onOrderCompleted($this->order(), $this->plan));
+        self::assertTrue($this->service->overview($this->user)['account_claimed']);
+        self::assertSame(1, $this->client->created);
+    }
+
+    public function test_migration_preserves_issued_values_caps_unissued_and_retires_duplicates(): void
+    {
+        $existing = $this->grant(); $duplicate = $this->grant();
+        [$otherUser, $other] = $this->independentGrant();
+        $existing->update(['status' => 'issued', 'amount_usd_cents' => 15000, 'issued_at' => time() - 10,
+            'attempts' => 1, 'bridge_url' => 'https://bridge.example.test', 'upstream_id' => '42', 'code' => 'fixture-grandfathered']);
+        $duplicate->update(['amount_usd_cents' => 40000]); $other->update(['amount_usd_cents' => 40000]);
+        $migration = require __DIR__ . '/../../../database/migrations/2026_11_06_000001_create_ai_credit_account_claims.php';
+        $migration->down(); $migration->up();
+        self::assertSame(15000, $existing->fresh()->amount_usd_cents);
+        self::assertSame('fixture-grandfathered', $this->service->claim($existing->id, $this->user)['code']);
+        self::assertSame('revoked', $duplicate->fresh()->status); self::assertSame(5000, $duplicate->fresh()->amount_usd_cents);
+        self::assertSame('eligible', $other->fresh()->status); self::assertSame(5000, $other->fresh()->amount_usd_cents);
+        self::assertSame(1, \App\Models\AiCreditAccountClaim::count());
+        self::assertSame(0, $this->client->posts);
+        self::assertSame('50.00', $this->service->claim($other->id, $otherUser)['amount_usd']);
+        $migration->up(); self::assertSame(2, \App\Models\AiCreditAccountClaim::count());
+    }
+
+    public function test_old_over_cap_uncertain_request_queries_original_quote_without_new_issue(): void
+    {
+        $grant = $this->grant();
+        $grant->update(['status' => 'reconciling', 'amount_usd_cents' => 15000, 'attempts' => 1,
+            'bridge_url' => 'https://bridge.example.test', 'next_attempt_at' => time() - 1]);
+        $this->service->reconcile($grant->id);
+        self::assertSame(0, $this->client->posts); self::assertSame(1, $this->client->gets);
+        self::assertSame('reconciling', $grant->fresh()->status); self::assertSame(15000, $grant->fresh()->amount_usd_cents);
+        $this->client->records[$grant->external_ref] = ['external_ref' => $grant->external_ref, 'id' => 1,
+            'code' => 'fixture-existing-high-value', 'type' => 'balance', 'value' => '150.00', 'status' => 'unused'];
+        $grant->refresh()->update(['next_attempt_at' => time() - 1]);
+        $this->service->reconcile($grant->id);
+        self::assertSame('issued', $grant->fresh()->status); self::assertSame(0, $this->client->posts);
+        self::assertSame('fixture-existing-high-value', $this->service->claim($grant->id, $this->user)['code']);
+    }
+
+    public function test_old_duplicate_uncertain_request_is_query_only_and_never_posts_again(): void
+    {
+        $first = $this->grant(); $duplicate = $this->grant();
+        $this->service->claim($first->id, $this->user);
+        $duplicate->update(['status' => 'reconciling', 'attempts' => 1, 'bridge_url' => 'https://bridge.example.test', 'next_attempt_at' => time() - 1]);
+        $posts = $this->client->posts;
+        $this->service->reconcile($duplicate->id);
+        self::assertSame($posts, $this->client->posts); self::assertSame('reconciling', $duplicate->fresh()->status);
+        $this->client->records[$duplicate->external_ref] = ['external_ref' => $duplicate->external_ref, 'id' => 2,
+            'code' => 'fixture-previous-duplicate', 'type' => 'balance', 'value' => '10.00', 'status' => 'used'];
+        $duplicate->refresh()->update(['next_attempt_at' => time() - 1]);
+        $this->service->reconcile($duplicate->id);
+        self::assertSame('redeemed', $duplicate->fresh()->status); self::assertSame($posts, $this->client->posts);
+    }
+
+    public function test_legacy_duplicate_created_after_first_issue_is_rejected_at_claim_time(): void
+    {
+        $first = $this->grant(); $this->service->claim($first->id, $this->user);
+        $order = $this->order();
+        $duplicate = $first->replicate(['id']);
+        $duplicate->fill(['order_id' => $order->id, 'trade_no' => $order->trade_no, 'external_ref' => 'late-fixture:' . $order->id,
+            'status' => 'eligible', 'attempts' => 0, 'bridge_url' => null, 'code' => null, 'upstream_id' => null, 'issued_at' => null]);
+        $duplicate->save();
+        self::assertSame('revoked', $this->service->claim($duplicate->id, $this->user)['status']);
+        self::assertSame(1, $this->client->posts);
+    }
+
+    public function test_admin_budget_counts_one_capped_opportunity_per_account(): void
+    {
+        $first = $this->grant(); $this->plan->update(['transfer_enable' => 8000]); $large = $this->grant();
+        [$otherUser, $other] = $this->independentGrant();
+        $summary = $this->service->records([])['summary'];
+        self::assertSame(2, $summary['eligible_count']); self::assertSame('100.00', $summary['eligible_amount_usd']);
+        $this->service->claim($first->id, $this->user);
+        $summary = $this->service->records([])['summary'];
+        self::assertSame(1, $summary['eligible_count']); self::assertSame('50.00', $summary['eligible_amount_usd']);
+        self::assertSame('revoked', $large->fresh()->status);
+    }
+
+    public function test_invalid_order_keeps_query_only_recovery_of_previously_requested_code(): void
+    {
+        $grant = $this->grant(); $this->client->loseResponse = true;
+        $this->service->claim($grant->id, $this->user);
+        $this->client->loseResponse = false;
+        Order::whereKey($grant->order_id)->delete();
+        $grant->refresh()->update(['next_attempt_at' => time() - 1]);
+        self::assertSame('issued', $this->service->reconcile($grant->id)['status']);
+        self::assertSame(1, $this->client->gets); self::assertSame(1, $this->client->posts);
+        self::assertSame(1, $this->client->created);
+    }
+
+    public function test_invalid_order_never_posts_an_uncertain_request_when_no_remote_code_exists(): void
+    {
+        $grant = $this->grant(); $this->client->failBeforeIssue = true;
+        $this->service->claim($grant->id, $this->user);
+        $this->client->failBeforeIssue = false;
+        $grant->order->update(['status' => Order::STATUS_CANCELLED]);
+        $grant->refresh()->update(['next_attempt_at' => time() - 1]);
+        self::assertSame('reconciling', $this->service->reconcile($grant->id)['status']);
+        self::assertSame(1, $this->client->gets); self::assertSame(1, $this->client->posts);
+        self::assertSame(0, $this->client->created);
+    }
+
+    public function test_failed_first_request_reserves_account_and_retry_recovers_only_original_grant(): void
+    {
+        $first = $this->grant(); $second = $this->grant();
+        $this->client->failBeforeIssue = true;
+        self::assertSame('reconciling', $this->service->claim($first->id, $this->user)['status']);
+        $this->client->failBeforeIssue = false;
+        self::assertSame('revoked', $this->service->claim($second->id, $this->user)['status']);
+        self::assertSame(1, $this->client->posts);
+        self::assertTrue($this->service->overview($this->user)['account_claimed']);
+        $first->refresh()->update(['next_attempt_at' => time() - 1]);
+        self::assertSame('issued', $this->service->reconcile($first->id)['status']);
+        self::assertSame(1, $this->client->created);
+        self::assertSame($first->id, \App\Models\AiCreditAccountClaim::find($this->user->id)->first_grant_id);
+    }
+
+    public function test_account_claim_table_rejects_a_second_permanent_slot(): void
+    {
+        $first = $this->grant(); $this->service->claim($first->id, $this->user);
+        try {
+            \App\Models\AiCreditAccountClaim::create(['user_id' => $this->user->id, 'first_grant_id' => $first->id, 'claimed_at' => time()]);
+            self::fail('Account primary key must enforce one slot');
+        } catch (\Illuminate\Database\QueryException $e) {
+            self::assertSame('23000', (string) $e->getCode());
+        }
+        self::assertSame(1, \App\Models\AiCreditAccountClaim::count());
     }
 
     public function test_real_http_client_uses_bridge_contract_and_stable_reference(): void

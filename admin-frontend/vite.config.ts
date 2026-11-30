@@ -52,6 +52,7 @@ export default defineConfig(({ mode }) => {
     },
   },
   build: {
+    manifest: 'manifest.json',
     outDir: buildOutDir,
     emptyOutDir: true,
   },

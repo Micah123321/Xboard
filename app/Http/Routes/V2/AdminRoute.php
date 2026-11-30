@@ -46,6 +46,15 @@ class AdminRoute
             });
 
             $entrySync = \App\Http\Controllers\V2\Admin\NyaEntrySyncController::class;
+            $router->group(['prefix' => 'flux-entry'], function ($route) {
+                $controller = \App\Http\Controllers\V2\Admin\FluxEntryController::class;
+                $route->get('state', [$controller, 'state']);
+                $route->get('connection', [$controller, 'connection']);
+                $route->post('connection/test', [$controller, 'testConnection'])->middleware('throttle:6,1,flux-connection');
+                foreach (['refresh', 'bind', 'unbind', 'preview', 'publish', 'rollback'] as $action) {
+                    $route->post($action, [$controller, $action])->middleware('throttle:30,1,flux-entry');
+                }
+            });
             $router->get('/server/entry-sync/settings', [$entrySync, 'settings']);
             $router->post('/server/entry-sync/settings', [$entrySync, 'save']);
             $router->get('/server/entry-sync/status', [$entrySync, 'status']);

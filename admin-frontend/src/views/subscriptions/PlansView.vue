@@ -254,7 +254,7 @@ onMounted(() => {
             <ElSwitch
               :model-value="row.show"
               :loading="isToggleLoading(row.id, 'show')"
-              @change="handleToggle(row, 'show', $event)"
+              @change="handleToggle(row as AdminPlanListItem, 'show', $event)"
             />
           </template>
         </ElTableColumn>
@@ -263,7 +263,7 @@ onMounted(() => {
             <ElSwitch
               :model-value="row.sell"
               :loading="isToggleLoading(row.id, 'sell')"
-              @change="handleToggle(row, 'sell', $event)"
+              @change="handleToggle(row as AdminPlanListItem, 'sell', $event)"
             />
           </template>
         </ElTableColumn>
@@ -272,7 +272,7 @@ onMounted(() => {
             <ElSwitch
               :model-value="row.renew"
               :loading="isToggleLoading(row.id, 'renew')"
-              @change="handleToggle(row, 'renew', $event)"
+              @change="handleToggle(row as AdminPlanListItem, 'renew', $event)"
             />
           </template>
         </ElTableColumn>
@@ -327,7 +327,7 @@ onMounted(() => {
           <template #default="{ row }">
             <div class="action-group">
               <ElTooltip content="编辑套餐">
-                <ElButton text class="action-btn" aria-label="编辑套餐" @click="openEditDrawer(row)">
+                <ElButton text class="action-btn" aria-label="编辑套餐" @click="openEditDrawer(row as AdminPlanListItem)">
                   <ElIcon><EditPen /></ElIcon>
                 </ElButton>
               </ElTooltip>
@@ -338,13 +338,13 @@ onMounted(() => {
                   aria-label="复制套餐"
                   :loading="isCopyLoading(row.id)"
                   :disabled="isCopyLoading(row.id)"
-                  @click="handleCopy(row)"
+                  @click="handleCopy(row as AdminPlanListItem)"
                 >
                   <ElIcon><CopyDocument /></ElIcon>
                 </ElButton>
               </ElTooltip>
               <ElTooltip content="删除套餐">
-                <ElButton text class="action-btn danger-btn" aria-label="删除套餐" @click="handleDelete(row)">
+                <ElButton text class="action-btn danger-btn" aria-label="删除套餐" @click="handleDelete(row as AdminPlanListItem)">
                   <ElIcon><Delete /></ElIcon>
                 </ElButton>
               </ElTooltip>

@@ -19,12 +19,20 @@ class GroupController extends Controller
             ->withCount('users')
             ->get();
 
-        // 只在需要时手动加载server_count
-        $serverGroups->each(function ($group) {
-            $group->setAttribute('server_count', $group->server_count);
-        });
+        $counts = [];
+        if ($serverGroups->isNotEmpty()) {
+            foreach (Server::query()->select('group_ids')->cursor() as $server) {
+                // Legacy rows can contain both numeric and string forms of the same ID.
+                foreach (array_unique($server->group_ids ?? []) as $id) {
+                    $counts[$id] = ($counts[$id] ?? 0) + 1;
+                }
+            }
+        }
 
-        return $this->success($serverGroups);
+        // Returning arrays avoids invoking the per-model serverCount accessor on serialization.
+        return $this->success($serverGroups->map(fn ($group) => [
+            ...$group->toArray(), 'server_count' => $counts[$group->id] ?? 0,
+        ]));
     }
 
     public function save(Request $request)

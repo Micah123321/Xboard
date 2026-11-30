@@ -1,5 +1,12 @@
 # syntax=docker/dockerfile:1.7
 
+FROM --platform=$BUILDPLATFORM node:22-alpine AS admin-assets
+WORKDIR /admin
+COPY admin-frontend/package.json admin-frontend/package-lock.json ./
+RUN npm ci
+COPY admin-frontend/ ./
+RUN ADMIN_BUILD_OUT_DIR=dist npm run build
+
 FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS entry-probe
 ARG TARGETOS
 ARG TARGETARCH
@@ -61,6 +68,7 @@ RUN --mount=type=cache,target=/tmp/composer-cache,sharing=locked \
     --no-autoloader
 
 COPY . /www
+COPY --from=admin-assets /admin/dist/ /www/public/assets/admin/
 COPY --from=entry-probe --chmod=0755 /out/mi-entry-probe /www/bin/mi-entry-probe
 
 COPY .docker /

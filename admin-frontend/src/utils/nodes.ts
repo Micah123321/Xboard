@@ -42,6 +42,7 @@ export interface NodeTrafficDetail {
 }
 
 export interface NodeTrafficLimitDetail {
+  accountingLabel: string
   enabled: boolean
   used: string
   limit: string
@@ -368,19 +369,21 @@ export function getNodeTrafficDetails(node: AdminNodeItem): NodeTrafficDetail[] 
 
 export function getNodeTrafficLimitDetail(node: AdminNodeItem): NodeTrafficLimitDetail {
   const snapshot = node.traffic_limit_snapshot
-  const metrics = node.metrics?.traffic_limit
+  const accountingMode = snapshot?.accounting_mode ?? node.traffic_limit_accounting_mode ?? 'proxy'
+  const reportedMetrics = node.metrics?.traffic_limit
+  const metrics = (reportedMetrics?.accounting_mode ?? 'proxy') === accountingMode ? reportedMetrics : undefined
   const limit = normalizeOptionalTrafficValue(snapshot?.limit)
     ?? normalizeOptionalTrafficValue(metrics?.limit)
     ?? normalizeTrafficValue(node.transfer_enable)
   const used = normalizeOptionalTrafficValue(snapshot?.used)
     ?? normalizeOptionalTrafficValue(metrics?.used)
-    ?? normalizeTrafficValue(node.u) + normalizeTrafficValue(node.d)
-  const status = normalizeText(snapshot?.status || metrics?.status || node.traffic_limit_status)
-  const suspended = Boolean(snapshot?.suspended) || Boolean(metrics?.suspended) || status === 'suspended'
+    ?? (accountingMode === 'proxy' ? normalizeTrafficValue(node.u) + normalizeTrafficValue(node.d) : null)
+  const status = normalizeText(snapshot ? snapshot.status : metrics?.status || node.traffic_limit_status)
+  const suspended = snapshot ? Boolean(snapshot.suspended) || status === 'suspended' : Boolean(metrics?.suspended) || status === 'suspended'
   const nextResetAt = normalizeOptionalTrafficValue(snapshot?.next_reset_at)
     ?? normalizeOptionalTrafficValue(metrics?.next_reset_at)
     ?? normalizeTrafficValue(node.traffic_limit_next_reset_at)
-  const percent = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0
+  const percent = limit > 0 ? Math.min(100, Math.round(((used ?? 0) / limit) * 100)) : 0
   const enabled = (snapshot ? Boolean(snapshot.enabled) : Boolean(node.traffic_limit_enabled)) && limit > 0
 
   let statusLabel = '未启用'
@@ -400,8 +403,9 @@ export function getNodeTrafficLimitDetail(node: AdminNodeItem): NodeTrafficLimit
 
   return {
     enabled,
-    used: formatTrafficBytes(used),
-    limit: formatTrafficBytes(limit),
+    accountingLabel: accountingMode === 'bidirectional' ? '双向估算' : '代理流量',
+    used: used === null ? '待同步' : `${Number((used / 1073741824).toFixed(2))} GiB`,
+    limit: `${Number((limit / 1073741824).toFixed(2))} GiB`,
     percent,
     statusLabel,
     tagType,

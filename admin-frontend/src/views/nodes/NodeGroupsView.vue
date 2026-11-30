@@ -188,7 +188,7 @@ onMounted(() => {
               link
               type="primary"
               class="metric-link"
-              @click="openNodeFilter(row)"
+              @click="openNodeFilter(row as AdminServerGroupItem)"
             >
               <ElIcon><Connection /></ElIcon>
               {{ row.server_count }}
@@ -202,10 +202,10 @@ onMounted(() => {
         <ElTableColumn label="操作" width="120" fixed="right">
           <template #default="{ row }">
             <div class="action-group">
-              <ElButton text class="action-btn" @click="openEditDialog(row)">
+              <ElButton text class="action-btn" @click="openEditDialog(row as AdminServerGroupItem)">
                 <ElIcon><EditPen /></ElIcon>
               </ElButton>
-              <ElButton text class="action-btn danger-btn" @click="handleDelete(row)">
+              <ElButton text class="action-btn danger-btn" @click="handleDelete(row as AdminServerGroupItem)">
                 <ElIcon><Delete /></ElIcon>
               </ElButton>
             </div>

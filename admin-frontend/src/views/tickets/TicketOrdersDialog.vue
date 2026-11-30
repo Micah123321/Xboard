@@ -10,6 +10,7 @@ import {
   getOrderStatusMeta,
   getOrderTypeMeta,
 } from '@/utils/orders'
+import type { AdminOrderListItem } from '@/types/api'
 import OrderDetailDrawer from '@/views/subscriptions/OrderDetailDrawer.vue'
 import { useTicketOrdersDialog } from './useTicketOrdersDialog'
 
@@ -123,11 +124,11 @@ watch([current, pageSize], () => {
         class="orders-table"
         row-key="id"
         empty-text="当前用户暂无订单"
-        @sort-change="handleSortChange"
+        @sort-change="({ prop, order }) => handleSortChange({ prop: prop ?? '', order })"
       >
         <ElTableColumn label="订单号" min-width="178">
           <template #default="{ row }">
-            <ElButton text class="order-link" @click="openDetail(row)">
+            <ElButton text class="order-link" @click="openDetail(row as AdminOrderListItem)">
               <span class="order-link__code mono">{{ row.trade_no }}</span>
               <ElIcon><TopRight /></ElIcon>
             </ElButton>
@@ -176,15 +177,15 @@ watch([current, pageSize], () => {
         </ElTableColumn>
         <ElTableColumn label="操作" width="82" fixed="right">
           <template #default="{ row }">
-            <ElDropdown trigger="click" @command="(command) => handleRowAction(command as 'detail' | 'confirm-commission', row)">
-              <ElButton text class="action-trigger" :loading="isRowActionWorking(row)">
+            <ElDropdown trigger="click" @command="(command) => handleRowAction(command as 'detail' | 'confirm-commission', row as AdminOrderListItem)">
+              <ElButton text class="action-trigger" :loading="isRowActionWorking(row as AdminOrderListItem)">
                 <ElIcon><MoreFilled /></ElIcon>
               </ElButton>
               <template #dropdown>
                 <ElDropdownMenu>
                   <ElDropdownItem command="detail">查看详情</ElDropdownItem>
                   <ElDropdownItem
-                    v-if="canQuickConfirmCommission(row)"
+                    v-if="canQuickConfirmCommission(row as AdminOrderListItem)"
                     command="confirm-commission"
                     divided
                   >

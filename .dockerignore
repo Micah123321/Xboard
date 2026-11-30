@@ -26,3 +26,6 @@ storage/laravels.conf
 storage/laravels.pid
 storage/laravels-timer-process.pid
 /frontend
+/admin-frontend/node_modules
+/admin-frontend/dist*
+/admin-frontend/.env*

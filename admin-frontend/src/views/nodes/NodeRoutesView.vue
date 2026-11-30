@@ -203,7 +203,7 @@ onMounted(() => {
         <ElTableColumn label="动作值" min-width="260">
           <template #default="{ row }">
             <div class="value-cell">
-              <strong>{{ formatNodeRouteActionValue(row) }}</strong>
+              <strong>{{ formatNodeRouteActionValue(row as AdminNodeRouteItem) }}</strong>
               <span>匹配 {{ row.match.length }} 条规则</span>
             </div>
           </template>
@@ -226,14 +226,14 @@ onMounted(() => {
         <ElTableColumn label="操作" width="110" fixed="right">
           <template #default="{ row }">
             <div class="action-group">
-              <ElButton text class="action-btn" @click="openEditDialog(row)">
+              <ElButton text class="action-btn" @click="openEditDialog(row as AdminNodeRouteItem)">
                 <ElIcon><EditPen /></ElIcon>
               </ElButton>
               <ElButton
                 text
                 class="action-btn danger-btn"
                 :loading="isDeleting(row.id)"
-                @click="handleDelete(row)"
+                @click="handleDelete(row as AdminNodeRouteItem)"
               >
                 <ElIcon><Delete /></ElIcon>
               </ElButton>

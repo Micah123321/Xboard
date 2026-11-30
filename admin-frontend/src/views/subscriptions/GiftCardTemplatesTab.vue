@@ -106,7 +106,7 @@ const pageSizeModel = computed({
       <ElTableColumn prop="id" label="ID" width="88" />
       <ElTableColumn label="状态" width="110">
         <template #default="{ row }">
-          <ElSwitch :model-value="Boolean(row.status)" @change="emit('toggle', row, $event)" />
+          <ElSwitch :model-value="Boolean(row.status)" @change="emit('toggle', row as AdminGiftCardTemplateItem, $event)" />
         </template>
       </ElTableColumn>
       <ElTableColumn label="名称" min-width="220">
@@ -125,7 +125,7 @@ const pageSizeModel = computed({
       <ElTableColumn label="奖励内容" min-width="260">
         <template #default="{ row }">
           <div class="reward-stack">
-            <span v-for="item in getGiftCardTemplateRewardSummary(row, plans)" :key="item" class="reward-chip">{{ item }}</span>
+            <span v-for="item in getGiftCardTemplateRewardSummary(row as AdminGiftCardTemplateItem, plans)" :key="item" class="reward-chip">{{ item }}</span>
           </div>
         </template>
       </ElTableColumn>
@@ -136,8 +136,8 @@ const pageSizeModel = computed({
       <ElTableColumn label="操作" width="130" fixed="right">
         <template #default="{ row }">
           <div class="action-group">
-            <ElButton text @click="emit('edit', row)"><ElIcon><EditPen /></ElIcon></ElButton>
-            <ElButton text class="danger-btn" @click="emit('delete', row)"><ElIcon><Delete /></ElIcon></ElButton>
+            <ElButton text @click="emit('edit', row as AdminGiftCardTemplateItem)"><ElIcon><EditPen /></ElIcon></ElButton>
+            <ElButton text class="danger-btn" @click="emit('delete', row as AdminGiftCardTemplateItem)"><ElIcon><Delete /></ElIcon></ElButton>
           </div>
         </template>
       </ElTableColumn>

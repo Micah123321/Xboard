@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import PageHeader from '@/components/PageHeader.vue'
+import FluxPanelConnection from './FluxPanelConnection.vue'
 import { computed, onMounted, reactive, ref } from 'vue'
 import type { ComponentPublicInstance } from 'vue'
 import { ElMessage } from 'element-plus'
@@ -23,7 +24,13 @@ const loading = ref(true)
 const reloading = ref(false)
 const saving = ref(false)
 const errorMessage = ref('')
-const activeSection = ref<SystemConfigSectionKey>('site')
+const activeSection = ref<SystemConfigSectionKey | 'control-panel'>('site')
+const controlPanel = ref<HTMLElement | null>(null)
+
+function showControlPanel() {
+  activeSection.value = 'control-panel'
+  controlPanel.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
 const auxiliaryAction = ref<'mail' | 'telegram' | null>(null)
 const plans = ref<AdminPlanListItem[]>([])
 const lastLoadedAt = ref<string | null>(null)
@@ -245,6 +252,9 @@ onMounted(() => {
 
     <section v-else class="config-shell">
       <aside class="config-nav">
+        <button type="button" class="nav-item" :class="{ active: activeSection === 'control-panel' }" @click="showControlPanel">
+          <span>控制面板</span><small>Flux</small>
+        </button>
         <button
           v-for="section in resolvedSections"
           :key="section.key"
@@ -271,6 +281,11 @@ onMounted(() => {
             <ElButton size="small" @click="loadPage('reload')">重新加载</ElButton>
           </template>
         </ElAlert>
+
+        <article ref="controlPanel" class="config-section" aria-label="控制面板">
+          <header class="section-header"><div class="section-copy"><h2>控制面板</h2></div></header>
+          <FluxPanelConnection :refresh-key="lastLoadedAt" />
+        </article>
 
         <article
           v-for="section in resolvedSections"

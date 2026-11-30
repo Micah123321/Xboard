@@ -174,7 +174,7 @@ function handleRangeChange() {
         </ElTableColumn>
         <ElTableColumn label="总计" min-width="110">
           <template #default="{ row }">
-            {{ formatTraffic(getTrafficTotal(row)) }}
+            {{ formatTraffic(getTrafficTotal(row as AdminTrafficLogItem)) }}
           </template>
         </ElTableColumn>
       </ElTable>

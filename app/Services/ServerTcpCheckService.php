@@ -48,6 +48,26 @@ class ServerTcpCheckService
         return $result;
     }
 
+    /** Probe a staged configuration without changing live heartbeat or visibility. */
+    public function primeEntryHealth(Server $server): bool
+    {
+        if (!$server->tcp_check_enabled || (int) $server->parent_id <= 0 || !$server->enabled) {
+            return true;
+        }
+        $entries = app(ServerEntryPointService::class);
+        $pool = $entries->candidates($server);
+        $health = $server->type === Server::TYPE_SHADOWSOCKS
+            ? (app(ServerShadowsocksProbeService::class)->probeServers([$server])[$server->id] ?? [])
+            : $this->probeEntries($pool);
+        if (!in_array(true, array_column($health, 'online'), true)) {
+            return false;
+        }
+        if ($server->entry_points_enabled) {
+            $entries->recordHealth($server, $health);
+        }
+        return true;
+    }
+
     private function checkServers(array $servers, array &$result): void
     {
         $entries = app(ServerEntryPointService::class);

@@ -23,16 +23,14 @@ import {
   fetchNodesPaginated,
   fetchNodeRoutes,
   getServerGroups,
-  getPlans,
+  getPlanOptions,
   fetchSubscriptionLabels,
   sortNodes,
   updateNode,
 } from '@/api/admin'
 import type {
   AdminNodeBatchUpdatePayload,
-  AdminNodeGfwCheck,
   AdminNodeItem,
-  AdminNodePaginationResult,
   AdminNodeRouteItem,
   AdminPlanListItem,
   AdminServerGroupItem,
@@ -102,9 +100,14 @@ const route = useRoute()
 const router = useRouter()
 const tableRef = ref<TableInstance>()
 const loading = ref(false)
-const errorMessage = ref('')
+const pageError = ref('')
+const allNodesError = ref('')
+const referenceError = ref('')
+const errorMessage = computed(() => [pageError.value, allNodesError.value, referenceError.value].filter(Boolean).join('；'))
 const nodes = ref<AdminNodeItem[]>([])
 const allNodes = ref<AdminNodeItem[]>([])
+const allNodesReady = ref(false)
+const pinning = ref(false)
 const totalCount = ref(0)
 const groups = ref<AdminServerGroupItem[]>([])
 const plans = ref<AdminPlanListItem[]>([])
@@ -116,7 +119,7 @@ const optionsLoading = ref(false)
 const routes = ref<AdminNodeRouteItem[]>([])
 const keyword = ref('')
 const typeFilter = ref('all')
-const groupFilter = ref('all')
+const groupFilter = ref(getRouteGroupQuery().trim() || 'all')
 const subscriptionLabelFilter = ref('all')
 const statusFilter = ref<NodeStatusFilter>('all')
 const visibilityFilter = ref<NodeVisibilityFilter>('all')
@@ -141,6 +144,12 @@ const batchDeleting = ref(false)
 const batchGfwChecking = ref(false)
 const currentTimestamp = ref(Math.floor(Date.now() / 1000))
 let autoCheckCountdownTimer: number | undefined
+let searchTimer: number | undefined
+let pageController: AbortController | undefined
+let allNodesController: AbortController | undefined
+let referenceController: AbortController | undefined
+let optionsController: AbortController | undefined
+let disposed = false
 
 const GFW_AUTO_CHECK_INTERVAL_MINUTES = 30
 
@@ -167,30 +176,32 @@ const hasActiveFilters = computed(() => (
 
 const summaryCards = computed(() => [
   { label: '节点总数', value: String(totalCount.value) },
-  { label: '显示中', value: String(countVisibleNodes(allNodes.value)) },
-  { label: '自动上线', value: String(countAutoOnlineNodes(allNodes.value)) },
-  { label: '自动墙检', value: String(countAutoGfwCheckNodes(allNodes.value)) },
-  { label: '已勾选', value: String(selectedNodes.value.length) },
+  { label: '显示中', value: allNodesReady.value ? String(countVisibleNodes(allNodes.value)) : '—' },
+  { label: '自动上线', value: allNodesReady.value ? String(countAutoOnlineNodes(allNodes.value)) : '—' },
+  { label: '自动墙检', value: allNodesReady.value ? String(countAutoGfwCheckNodes(allNodes.value)) : '—' },
+  { label: '已勾选', value: String(selectedNodeIds.value.length) },
 ])
 
-const batchTargetLabel = computed(() => (hasSelectedNodes.value ? `当前已选 ${selectedNodes.value.length} 个节点` : ''))
-const autoGfwParentNodes = computed(() => allNodes.value.filter((node) => !node.parent_id && node.gfw_check_enabled !== false))
+const batchTargetLabel = computed(() => (hasSelectedNodes.value ? `当前已选 ${selectedNodeIds.value.length} 个节点` : ''))
+const autoGfwParentNodes = computed(() => nodes.value.filter((node) => !node.parent_id && node.gfw_check_enabled !== false))
 const hasRunningAutoGfwTask = computed(() => autoGfwParentNodes.value.some((node) => {
   const status = String(node.gfw_check?.status ?? '').toLowerCase()
   return status === 'pending' || status === 'checking'
 }))
 
 const nextAutoGfwCheckHint = computed(() => {
+  if (loading.value) return '本页墙检状态加载中'
+  if (pageError.value) return '本页墙检状态加载失败'
   if (autoGfwParentNodes.value.length === 0) {
-    return '未开启父节点自动墙检'
+    return '本页无开启自动墙检的父节点'
   }
 
   if (hasRunningAutoGfwTask.value) {
-    return '本轮自动墙检进行中'
+    return '本页有父节点墙检进行中'
   }
 
   const nextTimestamp = getNextAutoGfwCheckTimestamp(currentTimestamp.value)
-  return `下次自动墙检：${formatCountdown(nextTimestamp - currentTimestamp.value)}（${formatClockTime(nextTimestamp)}）`
+  return `本页暂无进行中的父节点墙检；预计下次调度：${formatCountdown(nextTimestamp - currentTimestamp.value)}（${formatClockTime(nextTimestamp)}）`
 })
 
 function getRouteGroupQuery(): string {
@@ -203,12 +214,7 @@ function getRouteGroupQuery(): string {
 
 function applyRouteGroupFilter() {
   const groupValue = getRouteGroupQuery().trim()
-  if (!groupValue) {
-    return
-  }
-
-  const exists = groups.value.some((group) => String(group.id) === groupValue)
-  groupFilter.value = exists ? groupValue : 'all'
+  groupFilter.value = groupValue || 'all'
   currentPage.value = 1
 }
 
@@ -239,32 +245,19 @@ function isWorking(id: number): boolean {
   return workingIds.value.includes(id)
 }
 
-function buildGfwCheckState(node: AdminNodeItem, status: AdminNodeGfwCheck['status']): AdminNodeGfwCheck {
-  return {
-    id: node.gfw_check?.id,
-    status,
-    inherited: Boolean(node.parent_id),
-    source_node_id: node.parent_id ? Number(node.parent_id) : node.id,
-    updated_at: Math.floor(Date.now() / 1000),
-  }
+function responseData<T>(response: ApiResponse<T>, fallback: string): T {
+  if (response.status === 'fail' || response.error) throw new Error(response.error || response.message || fallback)
+  return response.data
 }
 
-function setNodeGfwCheckState(node: AdminNodeItem, status: AdminNodeGfwCheck['status']) {
-  node.gfw_check = buildGfwCheckState(node, status)
+function requireWriteSuccess(response: ApiResponse<boolean>, fallback: string) {
+  if (responseData(response, fallback) !== true) throw new Error(response.message || fallback)
 }
 
-function markStartedGfwChecks(nodesToUpdate: AdminNodeItem[], startedIds: number[]) {
-  if (startedIds.length === 0) {
-    return
-  }
-
-  const startedLookup = new Set(startedIds)
-  nodesToUpdate.forEach((node) => {
-    const sourceNodeId = Number(node.parent_id || node.id)
-    if (startedLookup.has(sourceNodeId)) {
-      setNodeGfwCheckState(node, 'pending')
-    }
-  })
+async function requestGfwChecks(ids: number[]) {
+  const result = responseData(await checkNodeGfw(ids), '墙状态检测发起失败')
+  if (!Array.isArray(result?.started) || !Array.isArray(result.skipped)) throw new Error('墙状态检测响应格式异常')
+  return result
 }
 
 function getNextAutoGfwCheckTimestamp(timestamp: number): number {
@@ -380,11 +373,48 @@ function syncTableSelection() {
   })
 }
 
-// Reload the lightweight full node list (for summary cards, sort dialog,
-// parent-node dropdown). Only needed when node topology changes.
+function stopPage() {
+  window.clearTimeout(searchTimer)
+  pageController?.abort()
+}
+
 async function loadAllNodes() {
-  const allNodesResponse = await fetchAllNodes()
-  allNodes.value = allNodesResponse.data ?? []
+  allNodesController?.abort()
+  const { signal } = allNodesController = new AbortController()
+  allNodesReady.value = false
+  try {
+    const response = await fetchAllNodes(signal)
+    if (signal.aborted) return
+    const rows = responseData(response, '节点概览加载失败')
+    if (!Array.isArray(rows)) throw new Error('节点概览响应格式异常')
+    allNodes.value = rows
+    allNodesReady.value = true
+    allNodesError.value = ''
+    pruneSelection()
+  } catch (error) {
+    if (!signal.aborted) allNodesError.value = error instanceof Error ? error.message : '节点概览加载失败，请刷新重试'
+  }
+}
+
+// Groups and routes are independent of node mutations and the current page.
+async function loadReferences() {
+  referenceController?.abort()
+  const controller = referenceController = new AbortController()
+  const signal = controller.signal
+  const commit = <T,>(request: Promise<ApiResponse<T[]>>, apply: (rows: T[]) => void) => request.then(response => {
+    if (signal.aborted) return
+    const rows = responseData(response, '选项加载失败')
+    if (!Array.isArray(rows)) throw new Error('选项响应格式异常')
+    apply(rows)
+  })
+  const results = await Promise.allSettled([
+    commit(getServerGroups(signal), rows => {
+      groups.value = rows
+      if (groupFilter.value !== 'all' && !rows.some(group => String(group.id) === groupFilter.value)) groupFilter.value = 'all'
+    }),
+    commit(fetchNodeRoutes(signal), rows => { routes.value = rows }),
+  ])
+  if (!signal.aborted) referenceError.value = results.some(r => r.status === 'rejected') ? '权限组或路由加载失败，请刷新重试' : ''
 }
 
 function getPlanDetail(node: AdminNodeItem) {
@@ -395,29 +425,48 @@ function getPlanDetail(node: AdminNodeItem) {
 }
 
 async function loadSubscriptionOptions() {
-  if (optionsLoading.value) return
+  optionsController?.abort()
+  const { signal } = optionsController = new AbortController()
   optionsLoading.value = true
   const results = await Promise.allSettled([
-    getPlans().then((response) => {
+    getPlanOptions(signal).then((response) => {
+      if (signal.aborted) return
       if (response.status === 'fail' || response.error || !Array.isArray(response.data)) throw new Error(response.message || response.error || '套餐响应格式异常')
       plans.value = response.data
       planLoadError.value = ''
     }),
-    fetchSubscriptionLabels().then((response) => {
+    fetchSubscriptionLabels(signal).then((response) => {
+      if (signal.aborted) return
       if (response.status === 'fail' || response.error || !Array.isArray(response.data)) throw new Error(response.message || response.error || '标签响应格式异常')
       labels.value = response.data
       labelsLoaded.value = true
       labelLoadError.value = ''
     }),
   ])
+  if (signal.aborted) return
   if (results[0].status === 'rejected') planLoadError.value = '套餐列表加载失败，请重试'
   if (results[1].status === 'rejected') labelLoadError.value = '订阅标签加载失败，请重试'
   optionsLoading.value = false
 }
 
-async function loadNodeBoard(reloadAllNodes = false) {
+async function refreshNodeData() {
+  if (!disposed) await Promise.all([loadPage(), loadAllNodes()])
+}
+
+async function loadNodeBoard(refreshReferences = false) {
+  if (disposed) return
+  if (refreshReferences) {
+    await Promise.all([refreshNodeData(), loadReferences(), loadSubscriptionOptions()])
+  } else {
+    await loadPage()
+  }
+}
+
+async function loadPage() {
+  stopPage()
+  const { signal } = pageController = new AbortController()
   loading.value = true
-  errorMessage.value = ''
+  pageError.value = ''
 
   try {
     const paginationParams: Record<string, unknown> = {
@@ -439,35 +488,21 @@ async function loadNodeBoard(reloadAllNodes = false) {
       paginationParams.sort_direction = nodeSortState.value.direction
     }
 
-    const shouldReloadAllNodes = reloadAllNodes || allNodes.value.length === 0
-    const tasks: Array<Promise<unknown>> = [
-      fetchNodesPaginated(paginationParams),
-      getServerGroups(),
-      fetchNodeRoutes(),
-      loadSubscriptionOptions(),
-    ]
-    // Fetch lightweight full list only on first mount or after a mutation,
-    // not on every filter toggle — it is independent of pagination filters.
-    if (shouldReloadAllNodes) {
-      tasks.unshift(loadAllNodes())
+    const paginatedResult = await fetchNodesPaginated(paginationParams, signal)
+    if (signal.aborted) return
+
+    if (!Array.isArray(paginatedResult.data) || !Number.isInteger(paginatedResult.total) || paginatedResult.total < 0) {
+      throw new Error('节点分页响应格式异常')
     }
+    nodes.value = paginatedResult.data
+    totalCount.value = paginatedResult.total
 
-    const results = await Promise.all(tasks)
-    const offset = shouldReloadAllNodes ? 1 : 0
-    const paginatedResult = results[offset] as AdminNodePaginationResult
-
-    nodes.value = paginatedResult.data ?? []
-    totalCount.value = paginatedResult.total ?? 0
-    groups.value = (results[offset + 1] as ApiResponse<AdminServerGroupItem[]>)?.data ?? []
-    routes.value = (results[offset + 2] as ApiResponse<AdminNodeRouteItem[]>)?.data ?? []
-    pruneSelection()
-    applyRouteGroupFilter()
     setCurrentPageInRange()
     syncTableSelection()
   } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '节点数据加载失败'
+    if (!signal.aborted) pageError.value = error instanceof Error ? error.message : '节点数据加载失败'
   } finally {
-    loading.value = false
+    if (!signal.aborted) loading.value = false
   }
 }
 
@@ -481,6 +516,16 @@ function handleReset() {
   relationFilter.value = 'all'
   gfwFilter.value = 'all'
   currentPage.value = 1
+}
+
+function openFluxEntry() {
+  if (selectedNodeIds.value.length && !allNodesReady.value) {
+    ElMessage.warning('节点概览尚未加载完成，暂时无法确认所选子节点；请刷新后重试')
+    return
+  }
+  const ids = selectedNodes.value.filter(node => Number(node.parent_id) > 0).map(node => node.id)
+  if (ids.length !== selectedNodeIds.value.length) ElMessage.info('入口管理仅带入已勾选的子节点')
+  void router.push({ name: 'FluxEntry', query: ids.length ? { ids: ids.join(',') } : {} })
 }
 
 function openNodeGroupManagement() {
@@ -503,6 +548,12 @@ function clearSelection() {
   syncTableSelection()
 }
 
+function removeSubmittedSelection(ids: number[]) {
+  const submitted = new Set(ids)
+  selectedNodeIds.value = selectedNodeIds.value.filter(id => !submitted.has(id))
+  syncTableSelection()
+}
+
 function openBatchEditor() {
   if (!hasSelectedNodes.value) {
     ElMessage.warning('请先勾选需要批量修改的节点')
@@ -512,60 +563,66 @@ function openBatchEditor() {
   batchEditVisible.value = true
 }
 
-async function handleBatchSubmit(payload: NodeBatchEditPayload) {
-  const updatePayload: AdminNodeBatchUpdatePayload = {
-    ids: [...selectedNodeIds.value],
-    ...payload,
+// The settings are already saved here. Only the decorated page depends on the new check.
+async function checkAfterUpdate(ids: number[]) {
+  stopPage()
+  const overview = disposed ? undefined : loadAllNodes()
+  try {
+    const { started, skipped } = await requestGfwChecks(ids)
+    if (started.length) {
+      ElMessage.success(`已发起 ${started.length} 个父节点墙状态检测`)
+    } else {
+      ElMessage.info(skipped[0]?.reason || '没有新的父节点墙检任务')
+    }
+  } catch (error) {
+    ElMessage.warning(error instanceof Error ? `设置已保存，但墙状态检测发起失败：${error.message}` : '设置已保存，但墙状态检测发起失败')
+  } finally {
+    if (!disposed) await loadPage()
+    await overview
   }
+}
 
+async function handleBatchSubmit(payload: NodeBatchEditPayload) {
+  const ids = [...selectedNodeIds.value]
+  if (!ids.length) {
+    ElMessage.warning('请先勾选需要批量修改的节点')
+    return
+  }
   try {
     await ElMessageBox.confirm(
-      `确认批量修改 ${selectedNodeIds.value.length} 个节点吗？本次只会更新已启用的字段。`,
+      `确认批量修改 ${ids.length} 个节点吗？本次只会更新已启用的字段。`,
       '批量修改节点',
       { type: 'warning' },
     )
-
     batchSubmitting.value = true
-    await batchUpdateNodes(updatePayload)
-    let started = 0
-    let skipped = 0
-    if (payload.gfw_check_enabled === true) {
-      const response = await checkNodeGfw(updatePayload.ids)
-      started = response.data?.started?.length ?? 0
-      skipped = response.data?.skipped?.length ?? 0
-    }
-    batchEditVisible.value = false
-    clearSelection()
-    if (started > 0) {
-      ElMessage.success(`已批量更新 ${updatePayload.ids.length} 个节点，并发起 ${started} 个父节点墙检测`)
-    } else if (payload.gfw_check_enabled === true && skipped > 0) {
-      ElMessage.info('已批量开启墙检测托管，所选父节点已有任务或所选节点为子节点')
-    } else {
-      ElMessage.success(`已批量更新 ${updatePayload.ids.length} 个节点`)
-    }
-    await loadNodeBoard(true)
+    requireWriteSuccess(await batchUpdateNodes({ ...payload, ids }), '批量修改失败')
   } catch (error) {
-    if (error === 'cancel' || error === 'close') {
-      return
-    }
+    batchSubmitting.value = false
+    if (error !== 'cancel' && error !== 'close') ElMessage.error(error instanceof Error ? error.message : '批量修改失败')
+    return
+  }
 
-    ElMessage.error(error instanceof Error ? error.message : '批量修改失败')
+  try {
+    batchEditVisible.value = false
+    removeSubmittedSelection(ids)
+    ElMessage.success(`已批量更新 ${ids.length} 个节点`)
+    if (payload.gfw_check_enabled === true) await checkAfterUpdate(ids)
+    else await refreshNodeData()
   } finally {
     batchSubmitting.value = false
   }
 }
 
 async function handleBatchDelete() {
-  if (!hasSelectedNodes.value) {
+  const ids = [...selectedNodeIds.value]
+  if (!ids.length) {
     ElMessage.warning('请先勾选需要批量删除的节点')
     return
   }
 
-  const deleteCount = selectedNodes.value.length
-
   try {
     await ElMessageBox.confirm(
-      `确认批量删除 ${deleteCount} 个节点吗？此操作不可恢复。`,
+      `确认批量删除 ${ids.length} 个节点吗？此操作不可恢复。`,
       '批量删除节点',
       {
         type: 'warning',
@@ -575,10 +632,10 @@ async function handleBatchDelete() {
     )
 
     batchDeleting.value = true
-    await batchDeleteNodes([...selectedNodeIds.value])
-    clearSelection()
-    ElMessage.success(`已批量删除 ${deleteCount} 个节点`)
-    await loadNodeBoard(true)
+    requireWriteSuccess(await batchDeleteNodes(ids), '批量删除失败')
+    removeSubmittedSelection(ids)
+    ElMessage.success(`已批量删除 ${ids.length} 个节点`)
+    await refreshNodeData()
   } catch (error) {
     if (error === 'cancel' || error === 'close') {
       return
@@ -597,14 +654,14 @@ async function handleCheckGfw(ids: number[], label: string) {
   }
 
   try {
-    const response = await checkNodeGfw(ids)
-    const started = response.data?.started?.length ?? 0
-    const skipped = response.data?.skipped?.length ?? 0
+    const response = await requestGfwChecks(ids)
+    const started = response.started.length
+    const skipped = response.skipped.length
 
     if (started > 0) {
       ElMessage.success(`${label}已发起墙状态检测，${started} 个父节点等待上报`)
     } else if (skipped > 0) {
-      const reason = response.data?.skipped?.[0]?.reason
+      const reason = response.skipped[0]?.reason
       ElMessage.info(reason || '所选节点暂未发起新的墙状态检测')
     } else {
       ElMessage.info('没有可检测的节点')
@@ -654,11 +711,9 @@ async function handleToggleShow(node: AdminNodeItem, nextValue: boolean) {
   markPending(switchingIds, node.id, true)
 
   try {
-    await updateNode({
-      id: node.id,
-      show: nextValue ? 1 : 0,
-    })
+    requireWriteSuccess(await updateNode({ id: node.id, show: nextValue ? 1 : 0 }), '显隐状态更新失败')
     ElMessage.success(nextValue ? '节点已显示' : '节点已隐藏')
+    await refreshNodeData()
   } catch (error) {
     node.show = previous
     ElMessage.error(error instanceof Error ? error.message : '显隐状态更新失败')
@@ -677,12 +732,9 @@ async function handleToggleAutoOnline(node: AdminNodeItem, nextValue: boolean) {
   markPending(autoSwitchingIds, node.id, true)
 
   try {
-    await updateNode({
-      id: node.id,
-      auto_online: nextValue,
-    })
-    await loadNodeBoard(true)
+    requireWriteSuccess(await updateNode({ id: node.id, auto_online: nextValue }), '自动上线状态更新失败')
     ElMessage.success(nextValue ? '已开启自动上线' : '已关闭自动上线')
+    await refreshNodeData()
   } catch (error) {
     node.auto_online = previous
     ElMessage.error(error instanceof Error ? error.message : '自动上线状态更新失败')
@@ -693,75 +745,59 @@ async function handleToggleAutoOnline(node: AdminNodeItem, nextValue: boolean) {
 
 async function handleToggleGfwCheck(node: AdminNodeItem, nextValue: boolean) {
   const previous = node.gfw_check_enabled !== false
-  const previousGfwCheck = node.gfw_check
-  if (previous === nextValue) {
-    return
-  }
+  if (previous === nextValue) return
 
   node.gfw_check_enabled = nextValue
   markPending(gfwSwitchingIds, node.id, true)
-
   try {
-    await updateNode({
-      id: node.id,
-      gfw_check_enabled: nextValue,
-    })
-
-    if (nextValue && !node.parent_id) {
-      try {
-        const response = await checkNodeGfw([node.id])
-        const startedIds = response.data?.started?.map((item) => item.id) ?? []
-        const hasPendingCheck = response.data?.skipped?.some((item) => item.id === node.id) ?? false
-        const started = startedIds.length
-
-        if (started > 0) {
-          markStartedGfwChecks(nodes.value, startedIds)
-          ElMessage.success('已开启墙检测托管，并发起墙状态检测')
-        } else if (hasPendingCheck) {
-          markStartedGfwChecks(nodes.value, [node.id])
-          ElMessage.info('已开启墙检测托管，已有检测任务等待节点领取或上报')
-        } else {
-          const reason = response.data?.skipped?.[0]?.reason
-          ElMessage.info(reason || '已开启墙检测托管，所选节点暂未发起新的墙状态检测')
-        }
-      } catch (error) {
-        ElMessage.warning(error instanceof Error
-          ? `已开启墙检测托管，但墙状态检测发起失败：${error.message}`
-          : '已开启墙检测托管，但墙状态检测发起失败')
-      }
-    } else {
-      ElMessage.success(nextValue ? '已开启墙检测托管' : '已关闭墙检测托管')
+    try {
+      requireWriteSuccess(await updateNode({ id: node.id, gfw_check_enabled: nextValue }), '墙检测托管状态更新失败')
+    } catch (error) {
+      node.gfw_check_enabled = previous
+      ElMessage.error(error instanceof Error ? error.message : '墙检测托管状态更新失败')
+      return
     }
-  } catch (error) {
-    node.gfw_check_enabled = previous
-    node.gfw_check = previousGfwCheck
-    ElMessage.error(error instanceof Error ? error.message : '墙检测托管状态更新失败')
+    ElMessage.success(nextValue ? '已开启墙检测托管' : '已关闭墙检测托管')
+    if (nextValue && !node.parent_id) await checkAfterUpdate([node.id])
+    else await refreshNodeData()
   } finally {
     markPending(gfwSwitchingIds, node.id, false)
   }
 }
 
 async function handlePinTop(node: AdminNodeItem) {
-  const orderedNodes = sortNodesByOrder(nodes.value)
+  if (pinning.value) return
+  if (!allNodesReady.value || !allNodes.value.some(item => item.id === node.id)) {
+    ElMessage.warning('全量节点列表尚未就绪或已变更，请刷新后重试')
+    return
+  }
+  const orderedNodes = sortNodesByOrder(allNodes.value)
   if (orderedNodes[0]?.id === node.id) {
-    ElMessage.info('当前节点已经在列表顶部')
+    ElMessage.info('当前节点已经在全局排序顶部')
     return
   }
 
+  pinning.value = true
   markPending(workingIds, node.id, true)
 
   try {
     const nextOrder = [node, ...orderedNodes.filter((item) => item.id !== node.id)]
-    await sortNodes(nextOrder.map((item, index) => ({
+    requireWriteSuccess(await sortNodes(nextOrder.map((item, index) => ({
       id: item.id,
       order: index + 1,
-    })))
-    currentPage.value = 1
+    }))), '节点置顶失败')
     ElMessage.success(`已将“${node.name}”置顶`)
-    await loadNodeBoard(true)
+    if (currentPage.value === 1) {
+      await refreshNodeData()
+    } else {
+      stopPage()
+      currentPage.value = 1 // The page watcher reloads page one.
+      await loadAllNodes()
+    }
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '节点置顶失败')
   } finally {
+    pinning.value = false
     markPending(workingIds, node.id, false)
   }
 }
@@ -822,10 +858,15 @@ onMounted(() => {
   autoCheckCountdownTimer = window.setInterval(() => {
     currentTimestamp.value = Math.floor(Date.now() / 1000)
   }, 30 * 1000)
-  void loadNodeBoard()
+  void loadNodeBoard(true)
 })
 
 onBeforeUnmount(() => {
+  disposed = true
+  stopPage()
+  allNodesController?.abort()
+  referenceController?.abort()
+  optionsController?.abort()
   if (autoCheckCountdownTimer !== undefined) {
     window.clearInterval(autoCheckCountdownTimer)
   }
@@ -838,39 +879,15 @@ watch(
   },
 )
 
-// Server-side filters and sort trigger a reload with the new scope applied before pagination.
-// Reset to page 1; if already on page 1 the currentPage watcher won't fire,
-// so reload explicitly.
-watch([keyword, typeFilter, groupFilter, subscriptionLabelFilter, statusFilter, visibilityFilter, relationFilter, gfwFilter, nodeSortState], () => {
-  if (currentPage.value === 1) {
-    void loadNodeBoard()
+const filters = [keyword, typeFilter, groupFilter, subscriptionLabelFilter, statusFilter, visibilityFilter, relationFilter, gfwFilter, nodeSortState, pageSize] as const
+watch(filters, () => { currentPage.value = 1 }, { flush: 'sync' })
+watch([...filters, currentPage], (next, previous) => {
+  stopPage()
+  if (next[0] !== previous[0]) {
+    searchTimer = window.setTimeout(() => void loadPage(), 300)
   } else {
-    currentPage.value = 1
+    void loadPage()
   }
-})
-
-// Pagination: page change or page-size change triggers a server reload.
-// Changing page size resets to page 1; both reload the current page from server.
-watch(pageSize, () => {
-  if (currentPage.value === 1) {
-    void loadNodeBoard()
-  } else {
-    currentPage.value = 1
-  }
-})
-
-watch(currentPage, (next, prev) => {
-  // React to user-driven page changes and page resets from filter/page-size
-  // watchers. Skip the initial set (prev === undefined) and no-op resets
-  // (next === prev) — those are handled by their own watchers when needed.
-  if (prev === undefined || next === prev) {
-    return
-  }
-  void loadNodeBoard()
-})
-
-watch(totalCount, () => {
-  setCurrentPageInRange()
 })
 
 watch(
@@ -934,12 +951,13 @@ watch(
             <ElIcon><Delete /></ElIcon>
             批量删除
           </ElButton>
+          <ElButton :icon="Connection" @click="openFluxEntry">入口管理</ElButton>
           <ElButton @click="openNodeGroupManagement">管理权限组</ElButton>
           <ElButton @click="handleReset" :disabled="!hasActiveFilters">
             <ElIcon><RefreshRight /></ElIcon>
             重置筛选
           </ElButton>
-          <ElButton @click="openSortEditor">编辑排序</ElButton>
+          <ElButton :disabled="!allNodesReady || pinning" @click="openSortEditor">编辑排序</ElButton>
         </div>
       </header>
 
@@ -1066,7 +1084,7 @@ watch(
               :type="row.parent_id ? 'warning' : 'success'"
               class="id-tag"
             >
-              {{ getNodeIdLabel(row) }}
+              {{ getNodeIdLabel(row as AdminNodeItem) }}
             </ElTag>
           </template>
         </ElTableColumn>
@@ -1091,7 +1109,7 @@ watch(
                   :model-value="Boolean(row.show)"
                   :loading="isSwitching(row.id)"
                   :disabled="Boolean(getNodeVisibilityDisabledReason(row))"
-                  @change="(value) => handleToggleShow(row, Boolean(value))"
+                  @change="(value) => handleToggleShow(row as AdminNodeItem, Boolean(value))"
                 />
               </div>
             </ElTooltip>
@@ -1117,7 +1135,7 @@ watch(
                 <ElSwitch
                   :model-value="row.gfw_check_enabled !== false"
                   :loading="isGfwSwitching(row.id)"
-                  @change="(value) => handleToggleGfwCheck(row, Boolean(value))"
+                  @change="(value) => handleToggleGfwCheck(row as AdminNodeItem, Boolean(value))"
                 />
               </div>
             </ElTooltip>
@@ -1139,7 +1157,7 @@ watch(
               <ElSwitch
                 :model-value="Boolean(row.auto_online)"
                 :loading="isAutoSwitching(row.id)"
-                @change="(value) => handleToggleAutoOnline(row, Boolean(value))"
+                @change="(value) => handleToggleAutoOnline(row as AdminNodeItem, Boolean(value))"
               />
             </div>
           </template>
@@ -1165,7 +1183,7 @@ watch(
               >
                 <template #reference>
                   <button class="node-cell__main node-name-trigger" type="button">
-                    <span class="node-dot" :class="getNodeStatusMeta(row).dotClass" />
+                    <span class="node-dot" :class="getNodeStatusMeta(row as AdminNodeItem).dotClass" />
                     <strong>{{ row.name }}</strong>
                   </button>
                 </template>
@@ -1196,9 +1214,9 @@ watch(
                     </article>
                   </section>
                   <section class="node-detail-section">
-                    <header class="node-detail-section__header">流量统计</header>
+                    <header class="node-detail-section__header">代理流量统计</header>
                     <article
-                      v-for="traffic in getNodeTrafficDetails(row)"
+                      v-for="traffic in getNodeTrafficDetails(row as AdminNodeItem)"
                       :key="`${row.id}-${traffic.key}`"
                       class="node-traffic-row"
                     >
@@ -1212,30 +1230,34 @@ watch(
                       </div>
                     </article>
                     <article
-                      v-if="getNodeTrafficLimitDetail(row).enabled"
+                      v-if="getNodeTrafficLimitDetail(row as AdminNodeItem).enabled"
                       class="node-traffic-row node-traffic-row--limit"
                     >
                       <div class="node-traffic-row__summary">
                         <span>月额度</span>
-                        <strong>{{ getNodeTrafficLimitDetail(row).used }} / {{ getNodeTrafficLimitDetail(row).limit }}</strong>
-                      </div>
-                      <div class="node-traffic-limit-bar">
-                        <span :style="{ width: `${getNodeTrafficLimitDetail(row).percent}%` }" />
+                        <strong>{{ getNodeTrafficLimitDetail(row as AdminNodeItem).used }} / {{ getNodeTrafficLimitDetail(row as AdminNodeItem).limit }}</strong>
                       </div>
                       <div class="node-traffic-row__split">
-                        <span>{{ getNodeTrafficLimitDetail(row).statusLabel }}</span>
-                        <span>{{ getNodeTrafficLimitDetail(row).nextReset }}</span>
+                        <span>限额统计口径</span>
+                        <span>{{ getNodeTrafficLimitDetail(row as AdminNodeItem).accountingLabel }}</span>
+                      </div>
+                      <div class="node-traffic-limit-bar">
+                        <span :style="{ width: `${getNodeTrafficLimitDetail(row as AdminNodeItem).percent}%` }" />
+                      </div>
+                      <div class="node-traffic-row__split">
+                        <span>{{ getNodeTrafficLimitDetail(row as AdminNodeItem).statusLabel }}</span>
+                        <span>{{ getNodeTrafficLimitDetail(row as AdminNodeItem).nextReset }}</span>
                       </div>
                     </article>
                   </section>
                   <section class="node-detail-section">
                     <header class="node-detail-section__header">
                       <span>节点统计</span>
-                      <small>{{ getNodeGfwMeta(row).label }}</small>
+                      <small>{{ getNodeGfwMeta(row as AdminNodeItem).label }}</small>
                     </header>
                     <div class="node-gfw-stat-grid">
                       <article
-                        v-for="stat in getNodeGfwStatisticDetails(row)"
+                        v-for="stat in getNodeGfwStatisticDetails(row as AdminNodeItem)"
                         :key="`${row.id}-${stat.key}`"
                         class="node-gfw-stat"
                       >
@@ -1248,8 +1270,8 @@ watch(
                 </div>
               </ElPopover>
               <div class="node-cell__sub">
-                <ElTag round effect="plain" :type="getNodeStatusMeta(row).tagType">
-                  {{ getNodeStatusMeta(row).label }}
+                <ElTag round effect="plain" :type="getNodeStatusMeta(row as AdminNodeItem).tagType">
+                  {{ getNodeStatusMeta(row as AdminNodeItem).label }}
                 </ElTag>
                 <ElTooltip v-if="getNodeBandwidthDetail(row).enabled" :content="`检测时间：${getNodeBandwidthDetail(row).checkedAt}`" placement="top">
                   <ElTag round effect="plain" :type="getNodeBandwidthDetail(row).tagType">
@@ -1257,12 +1279,12 @@ watch(
                   </ElTag>
                 </ElTooltip>
                 <ElTag
-                  v-if="getNodeTrafficLimitDetail(row).enabled"
+                  v-if="getNodeTrafficLimitDetail(row as AdminNodeItem).enabled"
                   round
                   effect="plain"
-                  :type="getNodeTrafficLimitDetail(row).tagType"
+                  :type="getNodeTrafficLimitDetail(row as AdminNodeItem).tagType"
                 >
-                  {{ getNodeTrafficLimitDetail(row).statusLabel }}
+                  {{ getNodeTrafficLimitDetail(row as AdminNodeItem).statusLabel }}
                 </ElTag>
                 <ElTag
                   v-if="row.auto_online"
@@ -1291,15 +1313,15 @@ watch(
                 >
                   自动隐藏
                 </ElTag>
-                <ElTooltip :content="getNodeGfwTooltip(row)" placement="top">
+                <ElTooltip :content="getNodeGfwTooltip(row as AdminNodeItem)" placement="top">
                   <ElTag
                     round
                     effect="plain"
-                    :type="getNodeGfwMeta(row).tagType"
+                    :type="getNodeGfwMeta(row as AdminNodeItem).tagType"
                     class="gfw-tag"
-                    :class="`gfw-tag--${getNodeGfwMeta(row).tone}`"
+                    :class="`gfw-tag--${getNodeGfwMeta(row as AdminNodeItem).tone}`"
                   >
-                    {{ getNodeGfwMeta(row).label }}
+                    {{ getNodeGfwMeta(row as AdminNodeItem).label }}
                   </ElTag>
                 </ElTooltip>
                 <span>{{ getNodeTypeLabel(row.type) }}</span>
@@ -1321,18 +1343,18 @@ watch(
           <template #default="{ row }">
             <div class="stack-cell">
               <div class="node-address-primary">
-                <strong>{{ getNodeAddress(row).primary }}</strong>
-                <ElTooltip v-if="getNodeAddress(row).alternatives.length > 0" placement="top" effect="light">
+                <strong>{{ getNodeAddress(row as AdminNodeItem).primary }}</strong>
+                <ElTooltip v-if="getNodeAddress(row as AdminNodeItem).alternatives.length > 0" placement="top" effect="light">
                   <button type="button" class="node-address-hint" aria-label="查看其他入口地址">?</button>
                   <template #content>
                     <div class="node-address-tooltip">
                       <strong class="node-address-tooltip__title">其他入口地址</strong>
-                      <span v-for="address in getNodeAddress(row).alternatives" :key="address" class="node-address-tooltip__item">{{ address }}</span>
+                      <span v-for="address in getNodeAddress(row as AdminNodeItem).alternatives" :key="address" class="node-address-tooltip__item">{{ address }}</span>
                     </div>
                   </template>
                 </ElTooltip>
               </div>
-              <span>{{ getNodeAddress(row).secondary }}</span>
+              <span>{{ getNodeAddress(row as AdminNodeItem).secondary }}</span>
             </div>
           </template>
         </ElTableColumn>
@@ -1387,25 +1409,25 @@ watch(
           </template>
           <template #default="{ row }">
             <ElTooltip
-              v-if="getPlanDetail(row).enabled"
-              :content="getPlanDetail(row).tooltip"
+              v-if="getPlanDetail(row as AdminNodeItem).enabled"
+              :content="getPlanDetail(row as AdminNodeItem).tooltip"
               placement="top"
             >
-              <ElTag round effect="plain" :type="getPlanDetail(row).tagType">
-                {{ getPlanDetail(row).label }}
+              <ElTag round effect="plain" :type="getPlanDetail(row as AdminNodeItem).tagType">
+                {{ getPlanDetail(row as AdminNodeItem).label }}
               </ElTag>
             </ElTooltip>
             <div class="group-tags" data-testid="node-access-groups" aria-label="权限组">
-              <span v-if="!getPlanDetail(row).enabled" class="muted-copy">沿用权限组</span>
+              <span v-if="!getPlanDetail(row as AdminNodeItem).enabled" class="muted-copy">沿用权限组</span>
               <ElTag
-                v-for="groupName in getNodeGroupNames(row)"
+                v-for="groupName in getNodeGroupNames(row as AdminNodeItem)"
                 :key="`${row.id}-${groupName}`"
                 round
                 effect="plain"
               >
                 {{ groupName }}
               </ElTag>
-              <span v-if="getNodeGroupNames(row).length === 0" class="muted-copy">未分配</span>
+              <span v-if="getNodeGroupNames(row as AdminNodeItem).length === 0" class="muted-copy">未分配</span>
             </div>
           </template>
         </ElTableColumn>
@@ -1414,7 +1436,7 @@ watch(
           <template #default="{ row }">
             <ElDropdown
               trigger="click"
-              @command="(command) => handleAction(command as NodeAction, row)"
+              @command="(command) => handleAction(command as NodeAction, row as AdminNodeItem)"
             >
               <ElButton
                 text
@@ -1430,7 +1452,7 @@ watch(
                   <ElDropdownItem command="check-gfw" :disabled="Boolean(row.parent_id)">
                     检测墙状态
                   </ElDropdownItem>
-                  <ElDropdownItem command="pin-top">置顶节点</ElDropdownItem>
+                  <ElDropdownItem command="pin-top" :disabled="!allNodesReady || pinning">置顶节点</ElDropdownItem>
                   <ElDropdownItem command="copy">复制节点</ElDropdownItem>
                   <ElDropdownItem command="delete" divided>删除节点</ElDropdownItem>
                 </ElDropdownMenu>

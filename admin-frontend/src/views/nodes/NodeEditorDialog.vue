@@ -272,7 +272,7 @@ watch(
           <div class="section-head">
             <div>
               <h3>基础信息</h3>
-              <p>先完成节点标识、地址、权限组与展示状态等通用配置。</p>
+              <p>节点标识、计费与连接设置。</p>
             </div>
           </div>
 
@@ -291,11 +291,11 @@ watch(
               />
             </ElFormItem>
 
-            <ElFormItem label="启用动态倍率" class="form-grid--full">
+            <ElFormItem class="form-grid--full">
               <div class="switch-row">
                 <div>
-                  <strong>根据时间段设置不同的倍率乘数</strong>
-                  <span>关闭后仅使用基础倍率；开启后可配置多个倍率区间。</span>
+                  <strong>动态倍率</strong>
+                  <span>按时段调整倍率；关闭后使用基础倍率。</span>
                 </div>
                 <ElSwitch v-model="form.rateTimeEnable" />
               </div>
@@ -345,11 +345,11 @@ watch(
               </ElSelect>
             </ElFormItem>
 
-            <ElFormItem v-if="form.parentId && form.type !== 'snell'" label="子节点单独倍率" class="form-grid--full">
+            <ElFormItem v-if="form.parentId && form.type !== 'snell'" class="form-grid--full">
               <div class="switch-row">
                 <div>
-                  <strong>使用该子节点的基础倍率与动态倍率</strong>
-                  <span>开启后按该子节点的订阅身份独立计费；需更新 mi-node 并刷新订阅。共用入口时计费身份不等同于实际中转线路。</span>
+                  <strong>子节点独立倍率</strong>
+                  <span>使用子节点倍率计费；需父节点支持，开启后刷新订阅。</span>
                 </div>
                 <ElSwitch v-model="form.childRateEnabled" />
               </div>
@@ -366,13 +366,13 @@ watch(
             </ElFormItem>
             <div class="form-grid--full">
               <ElCollapse data-testid="advanced-manual-plan-rules">
-                <ElCollapseItem title="高级：原节点手动套餐限制（清除标签后恢复）" name="manual-plans">
-                  <p v-if="form.subscriptionLabelId != null" class="footer-hint">当前按订阅标签执行，下列设置和值保留；清除标签后恢复这些规则。</p>
+                <ElCollapseItem title="高级：手动套餐限制" name="manual-plans">
+                  <p v-if="form.subscriptionLabelId != null" class="footer-hint">订阅标签优先；清除标签后恢复以下规则。</p>
                   <ElFormItem label="启用手动套餐限制">
                     <div class="switch-row">
                       <div>
-                        <strong>按套餐指定可使用此节点的用户</strong>
-                        <span>开启后需同时匹配节点权限组和所选套餐；关闭后仅按权限组分配，保留套餐选择。</span>
+                        <strong>套餐限制</strong>
+                        <span>需同时匹配权限组与套餐；关闭后仅匹配权限组。</span>
                       </div>
                       <ElSwitch v-model="form.planRestrictionEnabled" :disabled="form.subscriptionLabelId != null" />
                     </div>
@@ -419,16 +419,16 @@ watch(
             </ElFormItem>
 
             <div class="entry-points form-grid--full">
-              <ElFormItem label="随机入口">
+              <ElFormItem>
                 <div class="switch-row full-width">
                   <div>
-                    <strong>主入口与额外入口共同参与随机</strong>
-                    <span>开启后主入口和额外入口每次订阅随机下发一组，关闭后保留额外入口列表。</span>
+                    <strong>随机入口</strong>
+                    <span>每次订阅从主入口与额外入口中随机下发一组。</span>
                   </div>
                   <ElSwitch v-model="form.entryPointsEnabled" aria-label="随机入口" />
                 </div>
               </ElFormItem>
-              <p class="entry-points-hint">启用 TCP 端口检测后，Shadowsocks 多入口会验证实际代理请求，排除端口可连但无法转发的入口；其他协议仅检测 TCP 连通。全部故障暂不下发，已导入客户端需更新订阅才切换。</p>
+              <p class="entry-points-hint">TCP 检测会排除故障入口，SS 多入口同时验证转发；全部故障时暂停下发。客户端需刷新订阅切换入口。</p>
               <div v-if="form.entryPointsEnabled" class="entry-points-list">
                 <div v-for="(entry, index) in form.entryPoints" :key="entry.key" class="entry-point-row">
                   <ElFormItem :label="`额外入口 ${index + 1} 地址`" required>
@@ -465,49 +465,49 @@ watch(
                 <label class="switch-card">
                   <div>
                     <strong>前台显示</strong>
-                    <span>{{ showDisabledReason || '开启后节点会出现在可展示列表中。' }}</span>
+                    <span>{{ showDisabledReason || '在前台显示此节点。' }}</span>
                   </div>
                   <ElSwitch v-model="form.show" :disabled="Boolean(showDisabledReason)" />
                 </label>
                 <label class="switch-card">
                   <div>
                     <strong>自动上线</strong>
-                    <span>开启后后台会自动同步显示状态：在线显示，离线隐藏。</span>
+                    <span>在线显示，离线隐藏。</span>
                   </div>
                   <ElSwitch v-model="form.autoOnline" />
                 </label>
                 <label class="switch-card">
                   <div>
                     <strong>重连冷却</strong>
-                    <span>一小时内连断超过十次后隐藏六小时。</span>
+                    <span>1 小时内断连超过 10 次，隐藏 6 小时。</span>
                   </div>
                   <ElSwitch v-model="form.autoOnlineCooldownEnabled" :disabled="!form.autoOnline" />
                 </label>
                 <label class="switch-card">
                   <div>
                     <strong>墙检测托管</strong>
-                    <span>{{ form.parentId ? '子节点不独立检测，只控制是否随父节点自动隐藏或恢复。' : '开启后后台会自动检测并在疑似被墙时隐藏。' }}</span>
+                    <span>{{ form.parentId ? '随父节点的墙检测结果隐藏或恢复。' : '自动检测，疑似被墙时隐藏。' }}</span>
                   </div>
                   <ElSwitch v-model="form.gfwCheckEnabled" />
                 </label>
                 <label v-if="form.parentId" class="switch-card">
                   <div>
                     <strong>TCP 端口检测</strong>
-                    <span>检测入口连接端口；Shadowsocks 多入口额外验证代理转发。全部入口失败时，开启自动上线会隐藏该子节点。</span>
+                    <span>检测入口连通性，SS 多入口同时验证转发；全部失败时配合自动上线隐藏节点。</span>
                   </div>
                   <ElSwitch v-model="form.tcpCheckEnabled" />
                 </label>
                 <label class="switch-card">
                   <div>
                     <strong>带宽检测</strong>
-                    <span>节点下载 Cloudflare 公开测速数据（每次最多 10 MB）检测下行带宽，主控仅接收结果；低于全局阈值连续 3 次后自动停用，检测异常不计为低速。关闭此选项解除该节点的带宽阻断。同机共享测速，仅影响开启选项的节点。</span>
+                    <span>连续 3 次低于阈值自动停用，异常不计入；关闭后解除带宽阻断。</span>
                   </div>
                   <ElSwitch v-model="form.bandwidthCheckEnabled" />
                 </label>
                 <label class="switch-card">
                   <div>
                     <strong>启用节点</strong>
-                    <span>关闭后节点仍保留配置，但视为停用状态。</span>
+                    <span>关闭后停用，保留配置。</span>
                   </div>
                   <ElSwitch v-model="form.enabled" />
                 </label>
@@ -535,7 +535,14 @@ watch(
               </div>
             </ElFormItem>
 
-            <ElFormItem label="月流量额度（GB）">
+            <ElFormItem label="限额统计口径" class="form-grid--full">
+              <ElSelect v-model="form.trafficLimitAccountingMode" :disabled="!form.trafficLimitEnabled" class="full-width">
+                <ElOption label="代理流量（上传 + 下载）" value="proxy" />
+                <ElOption label="双向收发估算（2 × 代理流量）" value="bidirectional" />
+              </ElSelect>
+              <p class="footer-hint">双向模式仅估算服务器收发消耗，与用户套餐倍率独立；建议预留协议开销。</p>
+            </ElFormItem>
+            <ElFormItem label="月流量额度（GiB）">
               <ElInputNumber
                 v-model="form.trafficLimitGb"
                 :min="1"
@@ -582,7 +589,7 @@ watch(
           <div class="section-head">
             <div>
               <h3>动态倍率</h3>
-              <p>按时间段定义倍率规则，保存时会序列化为 `rate_time_ranges`。</p>
+              <p>设置各时段的倍率乘数。</p>
             </div>
             <ElButton @click="addRateRange">
               <ElIcon><Plus /></ElIcon>

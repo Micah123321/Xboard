@@ -1096,6 +1096,7 @@ export interface AdminNodeMetrics {
   active_users?: number
   kernel_status?: boolean
   traffic_limit?: {
+    accounting_mode?: AdminNodeTrafficLimitAccountingMode
     enabled?: boolean
     limit?: number
     used?: number
@@ -1115,7 +1116,10 @@ export interface AdminNodeTrafficStats {
   total: TrafficAmount
 }
 
+export type AdminNodeTrafficLimitAccountingMode = 'proxy' | 'bidirectional'
+
 export interface AdminNodeTrafficLimitSnapshot {
+  accounting_mode?: AdminNodeTrafficLimitAccountingMode
   enabled: boolean
   limit: number
   used: number
@@ -1177,6 +1181,7 @@ export interface AdminNodeItem {
   gfw_auto_hidden?: boolean
   gfw_auto_action_at?: number | null
   traffic_limit_enabled?: boolean
+  traffic_limit_accounting_mode?: AdminNodeTrafficLimitAccountingMode
   traffic_limit_reset_day?: number | null
   traffic_limit_reset_time?: string | null
   traffic_limit_timezone?: string | null
@@ -1274,6 +1279,11 @@ export interface AdminNodeUpdatePayload {
 
 export interface AdminNodeBatchUpdatePayload {
   ids: number[]
+  child_rate_enabled?: boolean
+  entry_points_enabled?: boolean
+  show?: number
+  tcp_check_enabled?: boolean
+  enabled?: boolean
   subscription_label_id?: number | null
   host?: string
   rate?: number
@@ -1316,6 +1326,7 @@ export interface AdminNodeSavePayload {
   bandwidth_check_enabled?: boolean
   transfer_enable?: number | null
   traffic_limit_enabled?: boolean
+  traffic_limit_accounting_mode?: AdminNodeTrafficLimitAccountingMode
   traffic_limit_reset_day?: number | null
   traffic_limit_reset_time?: string | null
   traffic_limit_timezone?: string | null

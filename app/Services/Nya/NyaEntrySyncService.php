@@ -37,6 +37,11 @@ class NyaEntrySyncService
             if ($servers->count() !== count($serverIds)) {
                 throw new RuntimeException('One or more selected server IDs do not exist; no changes saved.');
             }
+            // Take the same node locks as Flux binding before checking ownership.
+            if (\Illuminate\Support\Facades\Schema::hasTable('v2_flux_entry_bindings')
+                && DB::table('v2_flux_entry_bindings')->whereIn('server_id', $serverIds)->lockForUpdate()->first()) {
+                throw new RuntimeException('Flux manages one or more selected nodes; no NYA changes saved.');
+            }
             $result = ['servers' => $servers->count(), 'updated' => 0, 'matched' => 0,
                 'unchanged' => 0, 'skipped' => 0, 'changes' => [], 'warnings' => [],
                 'accounts_checked' => count($accounts), 'account_summaries' => array_values($accounts)];

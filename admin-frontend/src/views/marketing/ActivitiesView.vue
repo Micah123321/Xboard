@@ -5,6 +5,8 @@ import PageHeader from '@/components/PageHeader.vue'
 import { ActivityConflict, fetchActivities, saveActivity, publishActivity, deleteActivity } from '@/api/activities'
 import type { Activity, ActivityInput, ActivitySource, ActivityStatus } from '@/types/activities'
 
+const imageUrlExample = 'https://… 或 /activities/…'
+
 const sources: Record<ActivitySource, string> = { invite: '邀友', ai_credit: 'AI 福利', ai_topup: 'AI 充值', custom: '自定义' }
 const states: Record<ActivityStatus, string> = { draft: '草稿', scheduled: '定时', active: '生效', ended: '结束', unavailable: '不可用' }
 const rows = ref<Activity[]>([]), total = ref(0), current = ref(1)
@@ -139,7 +141,7 @@ onBeforeUnmount(() => { alive = false; ++requestId; controller.abort() })
           <ElFormItem label="活动说明"><ElInput v-model="form.summary" aria-label="活动说明" type="textarea" :rows="3" maxlength="240" show-word-limit /></ElFormItem>
           <ElFormItem label="活动权益（最多 6 条）"><div class="benefit-fields"><div v-for="(_, index) in form.benefits" :key="index" class="benefit-row"><ElInput v-model="form.benefits[index]" :aria-label="'权益 ' + (index + 1)" maxlength="180" /><ElButton link type="danger" :aria-label="'删除权益 ' + (index + 1)" @click="form.benefits.splice(index, 1)">删除</ElButton></div><ElButton :disabled="form.benefits.length >= 6" @click="form.benefits.push('')">添加权益</ElButton></div></ElFormItem>
           <details class="placeholder-help"><summary>动态权益占位符使用说明</summary><p>邀友：{invite_commission_percent} 为用户实际返佣比例，{invite_traffic_percent} 为邀友流量奖励比例；AI 充值：{ai_topup_bonus_percent} 为当前充值赠送比例。数值后可自行加 %。</p><p>用户页面按实际权益替换；此处预览仅展示比例名称，不虚构数值。支持标题、角标、说明、权益及按钮文字。</p></details>
-          <ElFormItem label="图片地址"><ElInput v-model="form.image_url" aria-label="图片地址" maxlength="2048" placeholder="https://… 或 /activities/…" /></ElFormItem>
+          <ElFormItem label="图片地址"><ElInput v-model="form.image_url" aria-label="图片地址" maxlength="2048" :placeholder="imageUrlExample" /></ElFormItem>
           <ElFormItem label="跳转地址"><ElInput v-model="form.target_url" aria-label="跳转地址" maxlength="2048" placeholder="/dashboard/finance/invite" /><div class="field-hint">内部页面使用 /dashboard/ 开头的路径，也可填写 HTTPS 地址。</div></ElFormItem>
           <ElFormItem label="按钮文字"><ElInput v-model="form.button_text" aria-label="按钮文字" maxlength="30" /></ElFormItem>
           <div class="field-pair"><ElFormItem label="展示主题"><ElSelect v-model="form.theme" aria-label="展示主题"><ElOption label="深海蓝" value="navy" /><ElOption label="靛青" value="indigo" /><ElOption label="青绿" value="teal" /></ElSelect></ElFormItem><ElFormItem label="排序"><ElInputNumber v-model="form.sort" aria-label="排序" :min="0" :max="10000" :precision="0" /></ElFormItem></div>

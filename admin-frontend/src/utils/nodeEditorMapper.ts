@@ -173,6 +173,7 @@ export function toNodeFormModel(node?: AdminNodeItem | null): NodeFormModel {
   form.name = toStringValue(node.name)
   form.code = toStringValue(node.code)
   form.rate = toNumberValue(node.rate, 1)
+  form.trafficLimitAccountingMode = node.traffic_limit_accounting_mode === 'bidirectional' ? 'bidirectional' : 'proxy'
   form.trafficLimitEnabled = toBooleanValue(node.traffic_limit_enabled)
   form.trafficLimitGb = bytesToGigabytes(node.transfer_enable)
   form.trafficLimitResetDay = toNullableNumber(node.traffic_limit_reset_day) ?? 1
@@ -600,6 +601,7 @@ export function toNodeSavePayload(form: NodeFormModel): AdminNodeSavePayload {
     bandwidth_check_enabled: form.bandwidthCheckEnabled,
     transfer_enable: form.trafficLimitEnabled ? gigabytesToBytes(form.trafficLimitGb) : 0,
     traffic_limit_enabled: form.trafficLimitEnabled,
+    traffic_limit_accounting_mode: form.trafficLimitAccountingMode,
     traffic_limit_reset_day: form.trafficLimitEnabled ? form.trafficLimitResetDay : null,
     traffic_limit_reset_time: form.trafficLimitEnabled ? form.trafficLimitResetTime : null,
     traffic_limit_timezone: form.trafficLimitEnabled ? form.trafficLimitTimezone.trim() || undefined : undefined,

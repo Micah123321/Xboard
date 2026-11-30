@@ -8,6 +8,7 @@ use InvalidArgumentException;
 
 class AiCreditPolicy
 {
+    public const MAX_AMOUNT_CENTS = 5000;
     public static function rateUnits(string $rate): int
     {
         if (!preg_match('/\A(0|[1-9][0-9]{0,3})(?:\.([0-9]{1,4}))?\z/D', $rate, $match)) {
@@ -23,7 +24,7 @@ class AiCreditPolicy
     public static function amountCents(int $gb, string $rate): int
     {
         if ($gb <= 0 || $gb > 100000000) return 0;
-        return intdiv($gb * self::rateUnits($rate) + 50, 100);
+        return min(self::MAX_AMOUNT_CENTS, intdiv($gb * self::rateUnits($rate) + 50, 100));
     }
 
     public static function money(int $cents): string

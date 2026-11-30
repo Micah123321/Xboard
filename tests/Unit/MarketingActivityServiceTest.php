@@ -128,6 +128,7 @@ class MarketingActivityServiceTest extends TestCase
     {
         $this->schema()->create('v2_order', fn ($table) => $table->id());
         (require __DIR__ . '/../../database/migrations/2026_10_25_000001_create_ai_credit_tables.php')->up();
+        (require __DIR__ . '/../../database/migrations/2026_11_06_000001_create_ai_credit_account_claims.php')->up();
         (require __DIR__ . '/../../database/migrations/2026_10_25_000002_create_ai_topup_tables.php')->up();
         $provider = AiCreditSetting::create(['id' => 1, 'instance_id' => 'fixture-credit',
             'settings' => ['enabled' => true, 'bridge_url' => 'https://provider.example.test'],

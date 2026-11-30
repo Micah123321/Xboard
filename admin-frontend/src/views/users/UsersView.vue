@@ -2,6 +2,7 @@
 import PageHeader from '@/components/PageHeader.vue'
 import { ChatLineRound, MoreFilled, Plus, RefreshRight, Search } from '@element-plus/icons-vue'
 import { useRouter } from 'vue-router'
+import type { AdminUserListItem } from '@/types/api'
 import { formatDateTime, formatTraffic } from '@/utils/dashboard'
 import { getUserStatusMeta, getUserUsagePercent } from '@/utils/users'
 import OrderAssignDrawer from '@/views/subscriptions/OrderAssignDrawer.vue'
@@ -226,8 +227,8 @@ const {
         </ElTableColumn>
         <ElTableColumn label="状态" width="108">
           <template #default="{ row }">
-            <ElTag :type="getUserStatusMeta(row).type" effect="plain" round>
-              {{ getUserStatusMeta(row).label }}
+            <ElTag :type="getUserStatusMeta(row as AdminUserListItem).type" effect="plain" round>
+              {{ getUserStatusMeta(row as AdminUserListItem).label }}
             </ElTag>
           </template>
         </ElTableColumn>
@@ -244,7 +245,7 @@ const {
             <div class="traffic-cell">
               <strong>{{ formatTraffic(row.total_used) }}</strong>
               <ElProgress
-                :percentage="getUserUsagePercent(row)"
+                :percentage="getUserUsagePercent(row as AdminUserListItem)"
                 :stroke-width="6"
                 :show-text="false"
                 color="#0071e3"
@@ -287,7 +288,7 @@ const {
         </ElTableColumn>
         <ElTableColumn label="操作" width="104" fixed="right">
           <template #default="{ row }">
-            <ElDropdown trigger="click" @command="(command) => command === 'view-access-traffic' ? router.push({ path: '/access-traffic', query: { user_id: row.id } }) : handleAction(command as UserAction, row)">
+            <ElDropdown trigger="click" @command="(command) => command === 'view-access-traffic' ? router.push({ path: '/access-traffic', query: { user_id: row.id } }) : handleAction(command as UserAction, row as AdminUserListItem)">
               <ElButton text class="action-trigger">
                 <ElIcon><MoreFilled /></ElIcon>
               </ElButton>

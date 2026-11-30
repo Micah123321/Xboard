@@ -274,7 +274,7 @@ onMounted(() => {
             <ElSwitch
               :model-value="Boolean(row.show)"
               :loading="isToggleLoading(row.id)"
-              @change="handleToggle(row, $event)"
+              @change="handleToggle(row as AdminKnowledgeListItem, $event)"
             />
           </template>
         </ElTableColumn>
@@ -298,11 +298,11 @@ onMounted(() => {
                 text
                 class="action-btn"
                 :loading="isDetailLoading(row.id)"
-                @click="openEditDialog(row)"
+                @click="openEditDialog(row as AdminKnowledgeListItem)"
               >
                 <ElIcon><EditPen /></ElIcon>
               </ElButton>
-              <ElButton text class="action-btn danger-btn" @click="handleDelete(row)">
+              <ElButton text class="action-btn danger-btn" @click="handleDelete(row as AdminKnowledgeListItem)">
                 <ElIcon><Delete /></ElIcon>
               </ElButton>
             </div>

@@ -33,7 +33,7 @@ const absent = computed(() => props.modelValue != null && !props.labels.some((la
       :value-on-clear="null"
       :loading="props.loading"
       :disabled="props.loading || Boolean(props.labelLoadError)"
-      placeholder="搜索订阅标签；清除后恢复原节点规则"
+      placeholder="选择订阅标签"
       no-data-text="暂无订阅标签，请先在订阅管理中创建"
       no-match-text="未找到匹配标签"
       aria-label="订阅标签"
@@ -49,10 +49,10 @@ const absent = computed(() => props.modelValue != null && !props.labels.some((la
           <ElTag v-for="id in selectedLabel.plan_ids" :key="id" effect="plain">{{ formatSubscriptionPlan(id, props.plans, props.planLoadError || (props.loading ? '加载中' : '')) }}</ElTag>
           <span v-if="!selectedLabel.plan_ids.length" class="label-warning">标签未绑定套餐，无人可用</span>
         </div>
-        <p>按该标签绑定套餐分配；原手动白名单保留，清除标签后恢复原规则。切换标签后按新标签执行。</p>
+        <p>按标签套餐分配；清除标签后恢复手动规则。</p>
       </template>
     </template>
-    <p v-else>未选择订阅标签，继续使用节点原有的手动套餐限制与权限组规则。</p>
+    <p v-else>未选标签时，按权限组与手动套餐规则分配。</p>
   </div>
 </template>
 

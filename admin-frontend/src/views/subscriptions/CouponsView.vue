@@ -138,7 +138,7 @@ async function handleDelete(coupon: AdminCouponListItem) {
 
 function handleSortChange(params: {
   column: TableColumnCtx<AdminCouponListItem>
-  prop: string
+  prop: string | null
   order: CouponSortOrder
 }) {
   sortKey.value = (params.prop || 'id') as CouponSortKey
@@ -218,7 +218,7 @@ onMounted(() => {
             <ElSwitch
               :model-value="row.show"
               :loading="isToggleLoading(row.id)"
-              @change="handleToggle(row, $event)"
+              @change="handleToggle(row as AdminCouponListItem, $event)"
             />
           </template>
         </ElTableColumn>
@@ -226,7 +226,7 @@ onMounted(() => {
           <template #default="{ row }">
             <div class="name-cell">
               <strong>{{ row.name }}</strong>
-              <span>{{ formatCouponValue(row) }}</span>
+              <span>{{ formatCouponValue(row as AdminCouponListItem) }}</span>
             </div>
           </template>
         </ElTableColumn>
@@ -262,17 +262,17 @@ onMounted(() => {
               <span class="expiry-pill" :class="getExpiryClass(row.ended_at)">
                 {{ getCouponExpiryMeta(row.ended_at).text }}
               </span>
-              <span>{{ formatCouponDateRange(row) }}</span>
+              <span>{{ formatCouponDateRange(row as AdminCouponListItem) }}</span>
             </div>
           </template>
         </ElTableColumn>
         <ElTableColumn label="操作" width="110" fixed="right">
           <template #default="{ row }">
             <div class="action-group">
-              <ElButton text class="action-btn" @click="openEditDialog(row)">
+              <ElButton text class="action-btn" @click="openEditDialog(row as AdminCouponListItem)">
                 <ElIcon><EditPen /></ElIcon>
               </ElButton>
-              <ElButton text class="action-btn danger-btn" @click="handleDelete(row)">
+              <ElButton text class="action-btn danger-btn" @click="handleDelete(row as AdminCouponListItem)">
                 <ElIcon><Delete /></ElIcon>
               </ElButton>
             </div>

@@ -3,6 +3,7 @@
 namespace App\Services\AiCredit;
 
 use App\Exceptions\ApiException;
+use App\Models\AiCreditAccountClaim;
 use App\Models\AiCreditGrant;
 use App\Models\AiCreditSetting;
 use App\Models\Order;
@@ -26,7 +27,7 @@ class AiCreditService
             'site_url' => 'https://codex.ccbvv.com/',
             'pricing_url' => 'https://codex-agent.ccbvv.com/pricing',
             'transparency_url' => 'https://codex-agent.ccbvv.com/transparency',
-            'rate_usd_per_gb' => '0.05', 'min_paid_cents' => 1500,
+            'rate_usd_per_gb' => '0.05', 'max_amount_usd' => '50.00', 'min_paid_cents' => 1500,
             'include_balance' => false, 'legacy_enabled' => true, 'plan_ids' => [],
             'starts_at' => null, 'ends_at' => null, 'bridge_url' => '',
             'version' => 1, 'activated_at' => null, 'legacy_max_order_id' => null,
@@ -36,7 +37,8 @@ class AiCreditService
     public function available(): bool
     {
         return DB::connection()->getSchemaBuilder()->hasTable('v2_ai_credit_settings')
-            && DB::connection()->getSchemaBuilder()->hasTable('v2_ai_credit_grants');
+            && DB::connection()->getSchemaBuilder()->hasTable('v2_ai_credit_grants')
+            && DB::connection()->getSchemaBuilder()->hasTable('v2_ai_credit_account_claims');
     }
 
     private function model(): AiCreditSetting
@@ -51,6 +53,8 @@ class AiCreditService
         $model = $this->available() ? AiCreditSetting::find(1) : null;
         $settings = array_replace(self::defaults(), $model?->settings ?? []);
         $settings['orders_since_at'] = self::ordersSinceAt();
+        $settings['max_amount_usd'] = '50.00';
+        $settings['one_time_per_account'] = true;
         $settings['bridge_token_set'] = (bool) $model?->bridge_token;
         $settings['provider_ready'] = $settings['bridge_token_set'] && $settings['bridge_url'] !== '';
         if ($public) {
@@ -145,20 +149,53 @@ class AiCreditService
         return $this->createGrant($order, $plan, $settings, 'order');
     }
 
+    private function accountClaim(int $userId): ?AiCreditAccountClaim
+    {
+        $claim = AiCreditAccountClaim::where('user_id', $userId)->lockForUpdate()->first();
+        if ($claim) return $claim;
+        // Also catch pre-migration results and uncertain requests written by an older worker.
+        $previous = AiCreditGrant::where('user_id', $userId)
+            ->where(function ($query) {
+                $query->whereNotNull('issued_at')->orWhereNotNull('upstream_id')->orWhereNotNull('code')
+                    ->orWhere('attempts', '>', 0)->orWhereNotNull('bridge_url')
+                    ->orWhereIn('status', ['issued', 'redeemed', 'generating', 'reconciling']);
+            })
+            ->orderByRaw("CASE WHEN issued_at IS NOT NULL OR status IN ('issued', 'redeemed') THEN 0 ELSE 1 END")
+            ->orderBy('id')->lockForUpdate()->first();
+        return $previous ? AiCreditAccountClaim::create([
+            'user_id' => $userId, 'first_grant_id' => $previous->id,
+            'claimed_at' => $previous->issued_at ?? $previous->created_at,
+        ]) : null;
+    }
+
     private function createGrant(Order $order, Plan $plan, array $settings, string $source): ?AiCreditGrant
     {
         $cents = AiCreditPolicy::amountCents((int) $plan->transfer_enable, $settings['rate_usd_per_gb']);
         if ($cents <= 0) return null;
         $instance = $this->model()->instance_id;
-        return AiCreditGrant::firstOrCreate(['order_id' => $order->id], [
-            'user_id' => $order->user_id, 'legacy_user_id' => $source === 'legacy' ? $order->user_id : null,
-            'external_ref' => $instance . ':order:' . $order->id, 'trade_no' => $order->trade_no,
-            'plan_id' => $plan->id, 'plan_name' => $plan->name, 'traffic_gb' => (int) $plan->transfer_enable,
-            'paid_amount_cents' => AiCreditPolicy::paidCents($order, (bool) $settings['include_balance']),
-            'amount_usd_cents' => $cents,
-            'policy_snapshot' => array_intersect_key($settings, array_flip(['version', 'rate_usd_per_gb', 'min_paid_cents', 'include_balance', 'orders_since_at'])),
-            'source' => $source, 'status' => 'eligible',
-        ]);
+        return DB::transaction(function () use ($order, $plan, $settings, $source, $cents, $instance): ?AiCreditGrant {
+            User::lockForUpdate()->findOrFail($order->user_id);
+            $existing = AiCreditGrant::where('order_id', $order->id)->lockForUpdate()->first();
+            if ($existing) return $existing;
+            if ($this->accountClaim((int) $order->user_id)) return null;
+            return AiCreditGrant::create([
+                'order_id' => $order->id, 'user_id' => $order->user_id, 'legacy_user_id' => $source === 'legacy' ? $order->user_id : null,
+                'external_ref' => $instance . ':order:' . $order->id, 'trade_no' => $order->trade_no,
+                'plan_id' => $plan->id, 'plan_name' => $plan->name, 'traffic_gb' => (int) $plan->transfer_enable,
+                'paid_amount_cents' => AiCreditPolicy::paidCents($order, (bool) $settings['include_balance']),
+                'amount_usd_cents' => $cents,
+                'policy_snapshot' => array_intersect_key($settings, array_flip(['version', 'rate_usd_per_gb', 'max_amount_usd', 'min_paid_cents', 'include_balance', 'orders_since_at'])),
+                'source' => $source, 'status' => 'eligible',
+            ]);
+        });
+    }
+
+    private function stopUnusedDuplicates(int $userId, int $selectedId): void
+    {
+        AiCreditGrant::where('user_id', $userId)->where('id', '!=', $selectedId)
+            ->whereIn('status', ['eligible', 'failed'])->where('attempts', 0)
+            ->whereNull('bridge_url')->whereNull('issued_at')->whereNull('upstream_id')->whereNull('code')
+            ->update(['status' => 'revoked', 'last_error' => '每个账号仅限领取一次，其他未领取资格已关闭', 'updated_at' => time()]);
     }
 
     public static function ordersSinceAt(): int
@@ -177,7 +214,7 @@ class AiCreditService
                     ->where('recent.period', '!=', Plan::PERIOD_RESET_TRAFFIC)
                     ->orderByDesc('recent.paid_at')->orderByDesc('recent.id')->limit(1);
             })
-            ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('v2_ai_credit_grants as l')->whereColumn('l.legacy_user_id', 'v2_order.user_id'));
+            ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('v2_ai_credit_account_claims as c')->whereColumn('c.user_id', 'v2_order.user_id'));
     }
 
     private function legacyOrders(array $settings, bool $currentOnly = false): Builder
@@ -229,7 +266,8 @@ class AiCreditService
             ->whereRaw('COALESCE(v2_order.total_amount, 0)' . ($settings['include_balance'] ? ' + COALESCE(v2_order.balance_amount, 0)' : '') . ' > ?', [(int) $settings['min_paid_cents']])
             ->when($settings['plan_ids'], fn ($q) => $q->whereIn('v2_order.plan_id', $settings['plan_ids']))
             ->whereHas('plan', fn ($q) => $q->where('transfer_enable', '>', 0))
-            ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('v2_ai_credit_grants as g')->whereColumn('g.order_id', 'v2_order.id'))
+            ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('v2_ai_credit_grants as g')->whereColumn('g.user_id', 'v2_order.user_id'))
+            ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('v2_ai_credit_account_claims as c')->whereColumn('c.user_id', 'v2_order.user_id'))
             ->orderBy('v2_order.id');
     }
 
@@ -261,7 +299,7 @@ class AiCreditService
             $locked = User::lockForUpdate()->findOrFail($user->id);
             if ($locked->banned) return 0;
             $orders = $this->legacyOrders($settings)->where('v2_order.user_id', $locked->id)
-                ->limit(max(1, min(100, $limit)))->lockForUpdate()->get();
+                ->reorder()->orderByDesc('v2_order.id')->limit(1)->lockForUpdate()->get();
             $created = 0;
             foreach ($orders as $order) {
                 if ($order->plan && $this->createGrant($order, $order->plan, $settings, $this->backfillSource($order))?->wasRecentlyCreated) $created++;
@@ -276,7 +314,9 @@ class AiCreditService
         if (!$this->available() || !$this->active($settings) || !$settings['legacy_enabled'] || !$settings['activated_at']) {
             return ['eligible_count' => 0, 'total_amount_usd' => '0.00', 'records' => [], 'truncated' => false];
         }
-        $orders = $this->legacyOrders($settings)->with('user')->limit($limit + 1)->get();
+        $candidates = $this->legacyOrders($settings)->reorder()->select(['v2_order.id', 'v2_order.user_id'])->toBase();
+        $firstPerAccount = DB::query()->fromSub($candidates, 'candidate')->selectRaw('MAX(candidate.id)')->groupBy('candidate.user_id');
+        $orders = $this->legacyOrders($settings)->whereIn('v2_order.id', $firstPerAccount)->with('user')->limit($limit + 1)->get();
         $records = []; $sum = 0;
         foreach ($orders->take($limit) as $order) {
             if (!$order->plan) continue;
@@ -329,12 +369,15 @@ class AiCreditService
         $settings['grants'] = $grants->map(fn ($g) => $this->serialize($g))->all();
         $settings['eligible_count'] = $this->available() ? AiCreditGrant::where('user_id', $user->id)->where('status', 'eligible')->count() : 0;
         $settings['history_count'] = $this->available() ? AiCreditGrant::where('user_id', $user->id)->where('status', '!=', 'eligible')->count() : 0;
-        $settings['eligible_amount_usd'] = AiCreditPolicy::money($this->available() ? (int) AiCreditGrant::where('user_id', $user->id)->where('status', 'eligible')->sum('amount_usd_cents') : 0);
+        $settings['account_claimed'] = $this->available() && (AiCreditAccountClaim::where('user_id', $user->id)->exists()
+            || AiCreditGrant::where('user_id', $user->id)->where(fn ($q) => $q->whereNotNull('issued_at')->orWhere('attempts', '>', 0)->orWhereNotNull('bridge_url')->orWhereIn('status', ['issued', 'redeemed', 'generating', 'reconciling']))->exists());
+        $settings['eligible_amount_usd'] = AiCreditPolicy::money($settings['account_claimed'] ? 0 : min(AiCreditPolicy::MAX_AMOUNT_CENTS, $this->available() ? (int) AiCreditGrant::where('user_id', $user->id)->where('status', 'eligible')->max('amount_usd_cents') : 0));
         $settings['issued_amount_usd'] = AiCreditPolicy::money($this->available() ? (int) AiCreditGrant::where('user_id', $user->id)->whereNotNull('issued_at')->sum('amount_usd_cents') : 0);
         $settings['ineligible_reason'] = !$this->available() ? '福利活动正在准备中'
+            : ($settings['account_claimed'] ? '每个账号仅限领取一次，该账号已领取或正在领取；已生成的兑换码可继续查看'
             : (!$settings['enabled'] ? '活动暂未开放领取，已生成的兑换码可继续查看'
                 : (!$user->isActive() && $grants->isEmpty() ? '订阅有效后可查看领取资格'
-                    : ($grants->isEmpty() ? '暂无合格订单：订单实付须大于 ¥' . AiCreditPolicy::money($settings['min_paid_cents']) . '，历史订单缺少付款凭据时请联系客服' : null)));
+                    : ($grants->isEmpty() ? '暂无合格订单：订单实付须大于 ¥' . AiCreditPolicy::money($settings['min_paid_cents']) . '，历史订单缺少付款凭据时请联系客服' : null))));
         return $settings;
     }
 
@@ -404,13 +447,39 @@ class AiCreditService
             }
             if (!in_array($grant->status, ['eligible', 'failed', 'generating', 'reconciling'], true)) return $grant;
             if (!$recoverOnly && (!$order || !in_array((int) $order->status, [Order::STATUS_COMPLETED, Order::STATUS_DISCOUNTED], true))) {
-                $grant->update(['status' => 'revoked', 'last_error' => '来源订单已失效']);
-                return $grant;
+                if ($grant->attempts > 0 || $grant->bridge_url !== null) {
+                    $recoverOnly = true;
+                } else {
+                    $grant->update(['status' => 'revoked', 'last_error' => '来源订单已失效']);
+                    return $grant;
+                }
             }
             if (!$start && in_array($grant->status, ['eligible', 'failed'], true)) return $grant;
             if ($grant->lease_until && $grant->lease_until > time()) return $grant;
             if (!$start && $grant->next_attempt_at && $grant->next_attempt_at > time()) return $grant;
             [$baseUrl] = $this->credentials($grant);
+            $account = $this->accountClaim((int) $grant->user_id);
+            $previouslyRequested = $grant->attempts > 0 || $grant->bridge_url !== null;
+            if ($account && (int) $account->first_grant_id !== (int) $grant->id) {
+                if (!$previouslyRequested) {
+                    $grant->update(['status' => 'revoked', 'last_error' => '每个账号仅限领取一次，该账号已领取或正在领取']);
+                    return $grant;
+                }
+                // An old duplicate request can be queried for its result, never submitted again.
+                $recoverOnly = true;
+            }
+            if (!$account) {
+                AiCreditAccountClaim::create(['user_id' => $grant->user_id, 'first_grant_id' => $grant->id, 'claimed_at' => time()]);
+            }
+            if (!$previouslyRequested) {
+                $grant->amount_usd_cents = min($grant->amount_usd_cents, AiCreditPolicy::MAX_AMOUNT_CENTS);
+                $snapshot = $grant->policy_snapshot ?? [];
+                $grant->policy_snapshot = array_replace($snapshot, ['max_amount_usd' => '50.00', 'one_time_per_account' => true]);
+            } elseif ($grant->amount_usd_cents > AiCreditPolicy::MAX_AMOUNT_CENTS) {
+                // Preserve an uncertain old quote for lookup, but do not create an over-cap code.
+                $recoverOnly = true;
+            }
+            $this->stopUnusedDuplicates((int) $grant->user_id, (int) ($account?->first_grant_id ?? $grant->id));
             $grant->fill(['status' => 'generating', 'bridge_url' => $baseUrl, 'lease_token' => $lease,
                 'lease_until' => time() + 90, 'next_attempt_at' => time() + 90, 'attempts' => $grant->attempts + 1])->save();
             return $grant;
@@ -421,7 +490,7 @@ class AiCreditService
             // Disabled accounts may recover a previously accepted request, never create another code.
             $data = ($recoverOnly || $grant->attempts > 1) ? $this->client->request('GET', $url, $token, $grant->external_ref) : null;
             if ($data === null) {
-                if ($recoverOnly) throw new ApiException('账户已停用，原发码请求保留并等待核对', 503);
+                if ($recoverOnly) throw new ApiException('该历史请求仅核对已有结果，暂停新增发码，请管理员核对', 503);
                 if (!$this->active($this->settings())) throw new ApiException('活动已暂停，原请求保留并等待核对', 503);
                 $data = $this->client->request('POST', $url, $token, $grant->external_ref, AiCreditPolicy::money($grant->amount_usd_cents));
             }
@@ -525,7 +594,12 @@ class AiCreditService
         foreach (['eligible', 'issued', 'redeemed', 'reconciling'] as $status) $summary[$status . '_count'] = AiCreditGrant::where('status', $status)->count();
         $summary['issued_count'] = AiCreditGrant::whereNotNull('issued_at')->count();
         $summary['reconciling_count'] += AiCreditGrant::where('status', 'generating')->count();
-        $summary['eligible_amount_usd'] = AiCreditPolicy::money((int) AiCreditGrant::where('status', 'eligible')->sum('amount_usd_cents'));
+        $eligible = AiCreditGrant::where('status', 'eligible')
+            ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('v2_ai_credit_account_claims as c')->whereColumn('c.user_id', 'v2_ai_credit_grants.user_id'))
+            ->selectRaw('user_id, CASE WHEN MAX(amount_usd_cents) > 5000 THEN 5000 ELSE MAX(amount_usd_cents) END AS amount_cents')
+            ->groupBy('user_id')->toBase();
+        $summary['eligible_count'] = DB::query()->fromSub($eligible, 'account_budget')->count();
+        $summary['eligible_amount_usd'] = AiCreditPolicy::money((int) DB::query()->fromSub($eligible, 'account_budget')->sum('amount_cents'));
         $summary['issued_amount_usd'] = AiCreditPolicy::money((int) AiCreditGrant::whereNotNull('issued_at')->sum('amount_usd_cents'));
         return $summary;
     }

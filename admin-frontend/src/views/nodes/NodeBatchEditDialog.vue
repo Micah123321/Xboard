@@ -2,7 +2,7 @@
 import { computed, reactive, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import type { AdminNodeBatchUpdatePayload, AdminPlanListItem, AdminServerGroupItem, AdminSubscriptionLabel } from '@/types/api'
-import { buildNodeBatchEditPayload, type NodeBatchEditForm } from '@/utils/nodeBatchEditor'
+import { buildNodeBatchEditPayload, createNodeBatchEditForm } from '@/utils/nodeBatchEditor'
 import SubscriptionLabelPicker from './SubscriptionLabelPicker.vue'
 
 type NodeBatchEditPayload = Omit<AdminNodeBatchUpdatePayload, 'ids'>
@@ -25,50 +25,31 @@ const emit = defineEmits<{
   retryOptions: []
 }>()
 
-const form = reactive<NodeBatchEditForm>({
-  updateSubscriptionLabel: false,
-  labelAction: 'assign',
-  subscriptionLabelId: null,
-  updateHost: false,
-  host: '',
-  updateRate: false,
-  rate: 1,
-  updateGroups: false,
-  groupIds: [] as number[],
-  updateAutoOnline: false,
-  autoOnline: true,
-  updateGfwCheck: false,
-  gfwCheckEnabled: true,
-  updateBandwidthCheck: false,
-  bandwidthCheckEnabled: false,
-})
+const form = reactive(createNodeBatchEditForm())
 
-const hasEnabledField = computed(() => (
-  form.updateHost
-  || form.updateRate
-  || form.updateGroups
-  || form.updateAutoOnline
-  || form.updateGfwCheck
-  || form.updateBandwidthCheck
-  || form.updateSubscriptionLabel
-))
+const booleanOptions = [
+  { update: 'updateChildRate', value: 'childRateEnabled', label: '子节点独立倍率', hint: '仅非 Snell 子节点；父节点须支持独立计费，开启后刷新订阅。' },
+  { update: 'updateEntryPoints', value: 'entryPointsEnabled', label: '随机入口', hint: '主入口与额外入口随机下发；需已配置额外入口。' },
+  { update: 'updateShow', value: 'show', label: '前台显示', hint: '控制前台可见性；自动上线或检测规则仍会影响显示。' },
+  { update: 'updateAutoOnline', value: 'autoOnline', label: '自动上线', hint: '在线显示，离线隐藏；关闭时同时关闭重连冷却。' },
+  { update: 'updateCooldown', value: 'autoOnlineCooldownEnabled', label: '重连冷却', hint: '需开启自动上线；1 小时内断连超过 10 次，隐藏 6 小时。' },
+  { update: 'updateGfwCheck', value: 'gfwCheckEnabled', label: '墙检测托管', hint: '被墙时隐藏，恢复后显示；子节点跟随父节点。' },
+  { update: 'updateTcpCheck', value: 'tcpCheckEnabled', label: 'TCP 端口检测', hint: '仅子节点：检测入口连通性，SS 多入口同时验证转发。' },
+  { update: 'updateBandwidthCheck', value: 'bandwidthCheckEnabled', label: '带宽检测', hint: '连续 3 次低于阈值自动停用；关闭解除带宽阻断。' },
+  { update: 'updateEnabled', value: 'enabled', label: '启用节点', hint: '关闭后停用，保留配置。' },
+] as const
+
+type BooleanOption = typeof booleanOptions[number]
+const hasEnabledField = computed(() => Object.keys(buildNodeBatchEditPayload(form)).length > 0)
+const changedFieldCount = computed(() => Object.keys(buildNodeBatchEditPayload(form)).length)
+
+function setBooleanOption(option: BooleanOption, value: string | number | boolean | undefined) {
+  form[option.update] = value !== -1
+  if (value !== -1) form[option.value] = value === 1
+}
 
 function resetForm() {
-  form.updateSubscriptionLabel = false
-  form.labelAction = 'assign'
-  form.subscriptionLabelId = null
-  form.updateHost = false
-  form.host = ''
-  form.updateRate = false
-  form.rate = 1
-  form.updateGroups = false
-  form.groupIds = []
-  form.updateAutoOnline = false
-  form.autoOnline = true
-  form.updateGfwCheck = false
-  form.gfwCheckEnabled = true
-  form.updateBandwidthCheck = false
-  form.bandwidthCheckEnabled = false
+  Object.assign(form, createNodeBatchEditForm())
 }
 
 function closeDialog() {
@@ -97,7 +78,7 @@ function handleSubmit() {
       return
     }
     if (form.subscriptionLabelId == null || !props.labels.some((label) => label.id === form.subscriptionLabelId)) {
-      ElMessage.warning('请选择订阅标签，或明确选择清除标签并恢复原节点规则')
+      ElMessage.warning('请选择订阅标签，或明确选择清除标签，恢复原规则')
       return
     }
   }
@@ -117,7 +98,8 @@ watch(
 <template>
   <ElDialog
     :model-value="props.visible"
-    width="min(680px, calc(100vw - 24px))"
+    width="min(760px, calc(100vw - 24px))"
+    top="4vh"
     class="node-batch-edit-dialog"
     destroy-on-close
     @close="closeDialog"
@@ -127,7 +109,7 @@ watch(
       <header class="batch-hero">
         <div>
           <h2>批量修改节点</h2>
-          <p>本轮仅对已勾选节点生效；支持统一修改节点地址 host、权限组和倍率。</p>
+          <p>仅修改已选节点；未选择的项目保持不变。</p>
         </div>
         <ElTag round effect="dark">
           已选 {{ props.selectedCount }} 个节点
@@ -147,14 +129,14 @@ watch(
             :label-load-error="props.labelLoadError" :plan-load-error="props.planLoadError"
             :loading="props.optionsLoading" @retry="emit('retryOptions')"
           />
-          <ElAlert v-else title="仅清除已选节点的订阅标签；各节点原手动白名单字段和值保留，并恢复原节点规则。" type="warning" :closable="false" show-icon />
+          <ElAlert v-else title="清除标签后恢复各节点的手动套餐与权限组规则。" type="warning" :closable="false" show-icon />
         </template>
       </section>
       <section class="batch-section">
         <label class="batch-switch-card">
           <div>
-            <strong>批量修改节点地址</strong>
-            <span>只修改 `host`，不改端口；适合整批切换域名或 IP。</span>
+            <strong>节点地址</strong>
+            <span>替换域名或 IP，保留端口。</span>
           </div>
           <ElSwitch v-model="form.updateHost" />
         </label>
@@ -169,8 +151,8 @@ watch(
       <section class="batch-section">
         <label class="batch-switch-card">
           <div>
-            <strong>批量修改权限组</strong>
-            <span>启用后会整体替换所选节点的权限组；留空表示清空权限组。</span>
+            <strong>权限组</strong>
+            <span>替换原权限组；留空则清空。</span>
           </div>
           <ElSwitch v-model="form.updateGroups" />
         </label>
@@ -195,8 +177,8 @@ watch(
       <section class="batch-section">
         <label class="batch-switch-card">
           <div>
-            <strong>批量修改倍率</strong>
-            <span>适合统一调整节点倍率，不会改动动态倍率规则。</span>
+            <strong>基础倍率</strong>
+            <span>统一基础倍率，保留动态倍率规则。</span>
           </div>
           <ElSwitch v-model="form.updateRate" />
         </label>
@@ -212,65 +194,42 @@ watch(
         />
       </section>
 
-      <section class="batch-section">
-        <label class="batch-switch-card">
-          <div>
-            <strong>批量设置自动上线</strong>
-            <span>启用后会统一设置所选节点是否由后台自动同步前台显示。</span>
+      <section class="batch-section batch-options" aria-label="节点选项">
+        <div class="batch-options__head">
+          <h3>节点选项</h3>
+          <span>选择本次要应用的状态</span>
+        </div>
+        <div
+          v-for="option in booleanOptions"
+          :key="option.value"
+          class="batch-option"
+          :class="{ 'batch-option--changed': form[option.update] }"
+          :data-testid="'batch-' + option.value"
+        >
+          <div class="batch-option__copy">
+            <strong>{{ option.label }}</strong>
+            <p>{{ option.hint }}</p>
           </div>
-          <ElSwitch v-model="form.updateAutoOnline" />
-        </label>
-
-        <label class="batch-switch-card batch-switch-card--nested">
-          <div>
-            <strong>{{ form.autoOnline ? '开启自动上线' : '关闭自动上线' }}</strong>
-            <span>关闭时节点显隐继续由管理员手动控制。</span>
-          </div>
-          <ElSwitch v-model="form.autoOnline" :disabled="!form.updateAutoOnline" />
-        </label>
-      </section>
-
-      <section class="batch-section">
-        <label class="batch-switch-card">
-          <div>
-            <strong>批量设置墙检测托管</strong>
-            <span>启用后父节点会自动检测；子节点不独立检测，只跟随父节点自动隐藏或恢复。</span>
-          </div>
-          <ElSwitch v-model="form.updateGfwCheck" />
-        </label>
-
-        <label class="batch-switch-card batch-switch-card--nested">
-          <div>
-            <strong>{{ form.gfwCheckEnabled ? '开启墙检测托管' : '关闭墙检测托管' }}</strong>
-            <span>关闭后不会参与自动墙检测和墙状态自动显隐。</span>
-          </div>
-          <ElSwitch v-model="form.gfwCheckEnabled" :disabled="!form.updateGfwCheck" />
-        </label>
-      </section>
-      <section class="batch-section">
-        <label class="batch-switch-card">
-          <div>
-            <strong>批量设置带宽检测</strong>
-            <span>节点下载 Cloudflare 公开测速数据（每次最多 10 MB）检测下行带宽，低于全局阈值连续 3 次后自动停用；同机共享测速，仅影响开启选项的节点。</span>
-          </div>
-          <ElSwitch v-model="form.updateBandwidthCheck" />
-        </label>
-        <label class="batch-switch-card batch-switch-card--nested">
-          <div>
-            <strong>{{ form.bandwidthCheckEnabled ? '开启带宽检测' : '关闭带宽检测' }}</strong>
-            <span>适用于所有所选节点；关闭此选项解除该节点的带宽阻断。</span>
-          </div>
-          <ElSwitch v-model="form.bandwidthCheckEnabled" :disabled="!form.updateBandwidthCheck" />
-        </label>
+          <ElRadioGroup
+            :model-value="form[option.update] ? Number(form[option.value]) : -1"
+            :aria-label="option.label"
+            size="small"
+            @update:model-value="setBooleanOption(option, $event)"
+          >
+            <ElRadioButton :value="-1">保持不变</ElRadioButton>
+            <ElRadioButton :value="1">开启</ElRadioButton>
+            <ElRadioButton :value="0">关闭</ElRadioButton>
+          </ElRadioGroup>
+        </div>
       </section>
     </div>
 
     <template #footer>
       <div class="batch-footer">
-        <span class="batch-footer__hint">未开启的批量字段不会被提交；自动上线不会改动端口与协议配置。</span>
+        <span class="batch-footer__hint">本次修改 {{ changedFieldCount }} 项</span>
         <div class="batch-footer__actions">
           <ElButton @click="closeDialog">取消</ElButton>
-          <ElButton type="primary" :loading="props.loading" @click="handleSubmit">
+          <ElButton type="primary" :loading="props.loading" :disabled="!hasEnabledField" @click="handleSubmit">
             确认批量修改
           </ElButton>
         </div>

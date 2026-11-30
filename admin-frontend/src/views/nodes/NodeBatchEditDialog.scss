@@ -1,4 +1,10 @@
 .node-batch-edit-dialog {
+  display: flex;
+  flex-direction: column;
+  max-height: 92dvh;
+
+  :deep(.el-dialog__body) { min-height: 0; overflow-y: auto; }
+  :deep(.el-dialog__footer) { flex-shrink: 0; }
   .batch-shell,
   .batch-section {
     display: grid;
@@ -6,8 +12,41 @@
   }
 
   .batch-shell {
-    gap: 20px;
+    gap: 16px;
+    padding-right: 6px;
   }
+
+  .batch-hero p { margin: 8px 0 0; }
+  .batch-hero :deep(.el-tag) { flex-shrink: 0; }
+
+  .batch-options { gap: 0; }
+  .batch-options__head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 12px;
+    padding-bottom: 8px;
+
+    h3 { margin: 0; font-size: 16px; }
+    span { color: var(--xboard-text-muted); font-size: 12px; }
+  }
+  .batch-option {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 18px;
+    padding: 14px 0;
+    border-top: 1px solid var(--el-border-color-lighter);
+
+    :deep(.el-radio-group) { flex-shrink: 0; flex-wrap: nowrap; }
+    :deep(.el-radio-button__inner) { padding: 8px 10px; }
+  }
+  .batch-option__copy {
+    min-width: 0;
+    strong { color: var(--xboard-text-strong); font-size: 14px; }
+    p { margin: 4px 0 0; color: var(--xboard-text-muted); font-size: 12px; line-height: 1.55; }
+  }
+  .batch-option--changed .batch-option__copy strong { color: var(--el-color-primary); }
 
   .batch-hero,
   .batch-switch-card,
@@ -50,12 +89,6 @@
     align-items: flex-start;
   }
 
-  .batch-switch-card--nested {
-    padding: 12px 14px;
-    border-radius: 16px;
-    background: #ffffff;
-  }
-
   .batch-switch-card strong {
     display: block;
     margin-bottom: 4px;
@@ -83,10 +116,16 @@
   }
 
   @media (max-width: 767px) {
+    .batch-section { padding: 14px; border-radius: 16px; }
+    .batch-hero h2 { font-size: 24px; }
+    .batch-option { flex-direction: column; align-items: stretch; gap: 10px; }
+    .batch-option :deep(.el-radio-group) { align-self: flex-start; }
+    .batch-options__head { flex-direction: column; gap: 4px; }
+    .batch-footer__hint { font-size: 12px; }
+    .batch-footer__actions { justify-content: flex-end; }
     .batch-hero,
     .batch-switch-card,
-    .batch-footer,
-    .batch-footer__actions {
+    .batch-footer {
       flex-direction: column;
       align-items: stretch;
     }

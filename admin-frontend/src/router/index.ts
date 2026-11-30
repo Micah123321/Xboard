@@ -36,6 +36,12 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '节点管理', kicker: 'Nodes' },
       },
       {
+        path: 'flux-entry',
+        name: 'FluxEntry',
+        component: () => import('@/views/nodes/FluxEntryView.vue'),
+        meta: { title: '入口管理', kicker: 'Flux Entry' },
+      },
+      {
         path: 'node-entry-sync',
         name: 'NodeEntrySync',
         component: () => import('@/views/nodes/EntrySyncView.vue'),
@@ -52,6 +58,12 @@ const routes: RouteRecordRaw[] = [
         name: 'NodeUpdates',
         component: () => import('@/views/node-updates/NodeUpdatesView.vue'),
         meta: { title: '节点更新', kicker: 'Node Updates' },
+      },
+      {
+        path: 'app-updates',
+        name: 'AppUpdates',
+        component: () => import('@/views/app-updates/AppUpdatesView.vue'),
+        meta: { title: '应用版本', kicker: 'App Releases' },
       },
       {
         path: 'node-groups',

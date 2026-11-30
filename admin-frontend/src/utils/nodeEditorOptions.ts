@@ -34,6 +34,7 @@ export interface NodeFormModel {
   name: string
   code: string
   rate: number
+  trafficLimitAccountingMode: 'proxy' | 'bidirectional'
   trafficLimitEnabled: boolean
   trafficLimitGb: number | null
   trafficLimitResetDay: number | null
@@ -308,6 +309,7 @@ export function createEmptyNodeForm(): NodeFormModel {
     name: '',
     code: '',
     rate: 1,
+    trafficLimitAccountingMode: 'proxy',
     trafficLimitEnabled: false,
     trafficLimitGb: null,
     trafficLimitResetDay: 1,

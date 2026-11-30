@@ -548,7 +548,7 @@ function handleAssignSuccess() {
   refreshOrders(true)
 }
 
-function handleSortChange(payload: { prop: string; order: 'ascending' | 'descending' | null }) {
+function handleSortChange(payload: { prop: string | null; order: 'ascending' | 'descending' | null }) {
   if (!payload.prop || !payload.order) {
     sortState.value = { id: 'created_at', desc: true }
     refreshOrders(false)
@@ -795,7 +795,7 @@ onMounted(() => {
 
         <ElTableColumn label="订单号" min-width="180">
           <template #default="{ row }">
-            <ElButton text class="order-link" @click="openDetail(row)">
+            <ElButton text class="order-link" @click="openDetail(row as AdminOrderListItem)">
               <span class="order-link__code mono">{{ row.trade_no }}</span>
               <ElIcon><TopRight /></ElIcon>
             </ElButton>
@@ -863,15 +863,15 @@ onMounted(() => {
 
         <ElTableColumn label="操作" width="96" fixed="right">
           <template #default="{ row }">
-            <ElDropdown trigger="click" @command="(command) => handleRowAction(command as OrderRowAction, row)">
-              <ElButton text class="action-trigger" :loading="isRowActionWorking(row)">
+            <ElDropdown trigger="click" @command="(command) => handleRowAction(command as OrderRowAction, row as AdminOrderListItem)">
+              <ElButton text class="action-trigger" :loading="isRowActionWorking(row as AdminOrderListItem)">
                 <ElIcon><MoreFilled /></ElIcon>
               </ElButton>
               <template #dropdown>
                 <ElDropdownMenu>
                   <ElDropdownItem command="detail">查看详情</ElDropdownItem>
                   <ElDropdownItem
-                    v-if="canQuickConfirmCommission(row)"
+                    v-if="canQuickConfirmCommission(row as AdminOrderListItem)"
                     command="confirm-commission"
                     divided
                   >

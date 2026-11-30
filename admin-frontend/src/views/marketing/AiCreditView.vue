@@ -7,6 +7,9 @@ import { getAiCreditSettings, saveAiCreditSettings, getAiCreditRecords, reconcil
 import type { AdminPlanListItem } from '@/types/api'
 import type { AiCreditSettings, AiCreditGrant, AiCreditRecords, AiCreditPreview } from '@/types/aiCredit'
 
+const bridgeUrlExample = 'https://bridge.example.com'
+const httpsPrefix = 'https://'
+
 const settings = reactive<AiCreditSettings>({ enabled: false, title: 'AI 中转福利', description: '', site_url: '', pricing_url: '', transparency_url: '', rate_usd_per_gb: '0.05', min_paid_cents: 1500, include_balance: false, legacy_enabled: false, starts_at: null, ends_at: null, plan_ids: [], bridge_url: '', bridge_token_set: false, provider_ready: false, version: 0 })
 const token = ref('')
 const plans = ref<AdminPlanListItem[]>([])
@@ -116,7 +119,7 @@ async function backfill() {
   if (!preview.value || busy.value || !savedLegacyEnabled.value || !loaded.value) return
   busy.value = true
   try {
-    await ElMessageBox.confirm('本次预览符合条件 ' + preview.value.eligible_count + ' 笔，总面额 ' + amount(preview.value.total_amount_usd) + '；执行上限 ' + previewLimit.value + ' 笔。仅为指定日期起的合格订单及当前有效订阅创建记录，同一订单不会重复创建。', '确认执行历史补领', { confirmButtonText: '确认执行补领', cancelButtonText: '取消', type: 'warning' })
+    await ElMessageBox.confirm('本次预览符合条件 ' + preview.value.eligible_count + ' 个账号，总面额 ' + amount(preview.value.total_amount_usd) + '；执行上限 ' + previewLimit.value + ' 个账号。仅为指定日期起的合格订单及当前有效订阅创建记录，按账户去重；已领取账号跳过，每个账号最高 $50。', '确认执行历史补领', { confirmButtonText: '确认执行补领', cancelButtonText: '取消', type: 'warning' })
     const result = await backfillAiCredit(previewLimit.value)
     preview.value = null
     backfillResult.value = '已创建 ' + result.created + ' 笔，跳过 ' + result.skipped + ' 笔。' + (result.has_more ? '仍有更多记录，请重新预览后继续。' : '本批次处理完毕。')
@@ -143,7 +146,9 @@ onMounted(() => { void loadSettings(); void loadRecords() })
                 <ElFormItem label="活动标题"><ElInput v-model="settings.title" maxlength="80" /></ElFormItem>
                 <ElFormItem label="活动说明"><ElInput v-model="settings.description" type="textarea" :rows="3" /></ElFormItem>
                 <div class="field-grid"><ElFormItem label="面额比例（USD / GB）"><ElInput v-model="settings.rate_usd_per_gb" inputmode="decimal" /></ElFormItem><ElFormItem label="实付门槛（分，严格大于）"><ElInputNumber v-model="settings.min_paid_cents" :min="1500" :precision="0" controls-position="right" /></ElFormItem></div>
-                <div class="rule-note">仅纳入北京时间 2026-10-20 00:00:00 起（含当天）、按支付时间计算的合格订阅订单；当前有效订阅即使来源订单早于该日期，也可补领一次。同一订单同时符合两项条件仅计一次。实际支付须 &gt; {{ settings.min_paid_cents }} 分（¥{{ (settings.min_paid_cents / 100).toFixed(2) }}）。续费、升档每单仅一次；年付不按月份倍增，升档按全额计算。</div>
+                <ElFormItem label="赠送上限（USD，固定）"><ElInput model-value="50.00" readonly /></ElFormItem>
+                <p class="field-hint">每个账号限领一次，最高赠$50；领取后续费/升级不再重复赠送。</p>
+                <div class="rule-note">仅纳入北京时间 2026-10-20 00:00:00 起（含当天）、按支付时间计算的合格订阅订单；当前有效订阅即使来源订单早于该日期，也可补领一次。两项资格按账户去重，已领取账号不再发放。实际支付须 &gt; {{ settings.min_paid_cents }} 分（¥{{ (settings.min_paid_cents / 100).toFixed(2) }}）。按套餐 GB × $0.05 计算且最高 $50，每个账号总共限领一次；年付不按月份倍增。</div>
                 <ElFormItem label="参与套餐"><ElSelect v-model="settings.plan_ids" multiple filterable placeholder="选择参与套餐（仅保存套餐 ID）"><ElOption v-for="plan in plans" :key="plan.id" :value="plan.id" :label="plan.name" /><ElOption v-for="id in settings.plan_ids.filter(id => !plans.some(p => p.id === id))" :key="id" :value="id" :label="'已选套餐 #' + id" /></ElSelect></ElFormItem>
                 <div class="field-grid"><ElFormItem label="开始时间（本地时间，可留空）"><ElDatePicker v-model="startDate" type="datetime" placeholder="不限制开始时间" /></ElFormItem><ElFormItem label="结束时间（本地时间，可留空）"><ElDatePicker v-model="endDate" type="datetime" placeholder="不限制结束时间" /></ElFormItem></div>
                 <div class="switch-row"><ElSwitch v-model="settings.include_balance" active-text="余额支付计入实付" /><span>默认关闭，仅计算符合条件的实付款项</span></div>
@@ -151,13 +156,13 @@ onMounted(() => { void loadSettings(); void loadRecords() })
               </div>
               <aside>
                 <h3>服务桥接</h3><p class="muted">连接福利提供方，密钥仅在更新时提交。</p>
-                <ElFormItem label="桥接服务 URL"><ElInput v-model="settings.bridge_url" placeholder="https://bridge.example.com" /></ElFormItem>
+                <ElFormItem label="桥接服务 URL"><ElInput v-model="settings.bridge_url" :placeholder="bridgeUrlExample" /></ElFormItem>
                 <ElFormItem label="桥接 Token"><ElInput v-model="token" type="password" autocomplete="new-password" :placeholder="settings.bridge_token_set ? '已设置，留空保留现有密钥' : '输入桥接密钥'" /><span class="field-hint">{{ settings.bridge_token_set ? '现有密钥已保存，不回显。' : '尚未设置密钥。' }}</span></ElFormItem>
                 <ElAlert :type="settings.provider_ready ? 'success' : 'warning'" :closable="false" :title="settings.provider_ready ? '提供方已就绪' : '提供方尚未就绪，请保存完整桥接配置'" />
                 <h3 class="links-heading">用户侧链接</h3>
-                <ElFormItem label="服务站点 URL"><ElInput v-model="settings.site_url" placeholder="https://" /></ElFormItem>
-                <ElFormItem label="定价说明 URL"><ElInput v-model="settings.pricing_url" placeholder="https://" /></ElFormItem>
-                <ElFormItem label="透明度说明 URL"><ElInput v-model="settings.transparency_url" placeholder="https://" /></ElFormItem>
+                <ElFormItem label="服务站点 URL"><ElInput v-model="settings.site_url" :placeholder="httpsPrefix" /></ElFormItem>
+                <ElFormItem label="定价说明 URL"><ElInput v-model="settings.pricing_url" :placeholder="httpsPrefix" /></ElFormItem>
+                <ElFormItem label="透明度说明 URL"><ElInput v-model="settings.transparency_url" :placeholder="httpsPrefix" /></ElFormItem>
               </aside>
             </div>
             <div class="save-bar"><span>配置版本 {{ settings.version }} · 所有变更保存后生效</span><ElButton type="primary" :loading="saving" :disabled="!loaded" native-type="submit">保存活动配置</ElButton></div>
@@ -172,17 +177,17 @@ onMounted(() => { void loadSettings(); void loadRecords() })
             <ElTableColumn label="面额" min-width="100"><template #default="{ row }"><b class="credit-amount">{{ amount(row.amount_usd) }}</b></template></ElTableColumn>
             <ElTableColumn label="状态 / 来源" min-width="130"><template #default="{ row }"><ElTag :type="row.status === 'redeemed' ? 'success' : row.status === 'failed' ? 'danger' : 'info'">{{ statuses[row.status] || row.status }}</ElTag><div class="muted">{{ row.source === 'legacy' ? '有效订阅补领' : '订单奖励' }}</div></template></ElTableColumn>
             <ElTableColumn label="创建时间" min-width="175"><template #default="{ row }">{{ time(row.created_at) }}</template></ElTableColumn>
-            <ElTableColumn label="操作" min-width="210"><template #default="{ row }"><ElButton link type="primary" @click="detail = row">详情</ElButton><ElButton link type="primary" :disabled="busy" @click="act(row, false)">核对原请求</ElButton><ElButton link type="danger" :disabled="busy || row.status === 'revoked'" @click="act(row, true)">停用</ElButton></template></ElTableColumn>
+            <ElTableColumn label="操作" min-width="210"><template #default="{ row }"><ElButton link type="primary" @click="detail = row as AiCreditGrant">详情</ElButton><ElButton link type="primary" :disabled="busy" @click="act(row as AiCreditGrant, false)">核对原请求</ElButton><ElButton link type="danger" :disabled="busy || row.status === 'revoked'" @click="act(row as AiCreditGrant, true)">停用</ElButton></template></ElTableColumn>
           </ElTable>
           <div class="pager"><ElPagination v-model:current-page="filters.current" :page-size="filters.page_size" :total="ledger?.total || 0" layout="prev, pager, next" @current-change="loadRecords" /><span>共 {{ ledger?.total || 0 }} 笔</span></div>
         </ElTabPane>
         <ElTabPane label="历史补领" name="legacy">
-          <div class="section-heading"><div><h3>为符合范围的订单与有效订阅补齐福利</h3><p>仅纳入北京时间 2026-10-20 00:00:00 起（含当天）支付的合格订阅订单，以及来源订单早于该日期的当前有效订阅。同一订单仅计一次，实付须大于门槛；预览只读。</p></div></div>
+          <div class="section-heading"><div><h3>为符合范围的订单与有效订阅补齐福利</h3><p>仅纳入北京时间 2026-10-20 00:00:00 起（含当天）支付的合格订阅订单，以及来源订单早于该日期的当前有效订阅。按账户去重，每个账号限领一次且最高 $50，已领取账号跳过，实付须大于门槛；预览只读。</p></div></div>
           <ElAlert title="以已保存的活动规则进行计算；修改规则后请重新预览。" type="info" :closable="false" />
           <div class="legacy-actions"><ElInputNumber v-model="limit" aria-label="补领批次上限" :min="1" :precision="0" :disabled="busy" /><ElButton :loading="busy" :disabled="!loaded" @click="makePreview">预览历史补领</ElButton><ElButton type="primary" :disabled="!preview || !preview.eligible_count || !savedLegacyEnabled || !loaded || busy" @click="backfill">执行本批补领</ElButton></div>
           <p v-if="!savedLegacyEnabled" class="muted">请先开启并保存「允许历史补领」，再执行补领。</p>
           <ElAlert v-if="backfillResult" :title="backfillResult" type="success" :closable="false" />
-          <template v-if="preview"><div class="preview-summary"><span>符合条件 <b>{{ preview.eligible_count }}</b> 笔</span><span>总面额 <b>{{ amount(preview.total_amount_usd) }}</b></span><ElTag v-if="preview.truncated" type="warning">预览已截断，仍有更多记录</ElTag></div><ElTable :data="preview.records" empty-text="没有符合范围的订单或有效订阅"><ElTableColumn prop="email" label="用户" min-width="200" /><ElTableColumn prop="user_id" label="用户 ID" width="90" /><ElTableColumn prop="trade_no" label="订单号" min-width="180" /><ElTableColumn prop="plan_name" label="套餐" min-width="140" /><ElTableColumn prop="traffic_gb" label="流量 GB" width="100" /><ElTableColumn label="实付"><template #default="{ row }">¥{{ (row.paid_amount_cents / 100).toFixed(2) }}</template></ElTableColumn><ElTableColumn label="面额 USD"><template #default="{ row }">{{ amount(row.amount_usd) }}</template></ElTableColumn></ElTable></template>
+          <template v-if="preview"><div class="preview-summary"><span>符合条件 <b>{{ preview.eligible_count }}</b> 个账号</span><span>总面额 <b>{{ amount(preview.total_amount_usd) }}</b></span><ElTag v-if="preview.truncated" type="warning">预览已截断，仍有更多记录</ElTag></div><ElTable :data="preview.records" empty-text="没有符合范围的订单或有效订阅"><ElTableColumn prop="email" label="用户" min-width="200" /><ElTableColumn prop="user_id" label="用户 ID" width="90" /><ElTableColumn prop="trade_no" label="订单号" min-width="180" /><ElTableColumn prop="plan_name" label="套餐" min-width="140" /><ElTableColumn prop="traffic_gb" label="流量 GB" width="100" /><ElTableColumn label="实付"><template #default="{ row }">¥{{ (row.paid_amount_cents / 100).toFixed(2) }}</template></ElTableColumn><ElTableColumn label="面额 USD"><template #default="{ row }">{{ amount(row.amount_usd) }}</template></ElTableColumn></ElTable></template>
           <ElEmpty v-else-if="!backfillResult" description="先预览指定日期起的合格订单与当前有效订阅，再确认执行" />
         </ElTabPane>
       </ElTabs>
