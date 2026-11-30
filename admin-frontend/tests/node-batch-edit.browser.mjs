@@ -72,15 +72,22 @@ try {
     for (const id of [11, 12]) {
       const row = page.locator('.el-table__row').filter({ hasText: 'Fixture node ' + id }).first()
       const checkbox = row.getByRole('checkbox').first()
-      if (!await checkbox.isChecked()) await checkbox.check()
+      if (!await checkbox.isChecked()) await checkbox.locator('xpath=ancestor::label[1]').click()
+      assert.ok(await checkbox.isChecked())
     }
     await page.getByRole('button', { name: '批量修改', exact: true }).click()
     await dialog.waitFor()
   }
-  const choose = (key, label) => dialog.getByTestId('batch-' + key).getByRole('radio', { name: label, exact: true }).check()
+  const choose = async (key, label) => {
+    const option = dialog.getByTestId('batch-' + key).getByRole('radio', { name: label, exact: true })
+    await option.locator('xpath=ancestor::label[1]').click()
+    assert.ok(await option.isChecked())
+  }
   const submit = async () => {
     await dialog.getByRole('button', { name: '确认批量修改', exact: true }).click()
-    await page.locator('.el-message-box').getByRole('button', { name: /确定|确认/ }).click()
+    const confirmation = page.locator('.el-message-box')
+    await confirmation.waitFor()
+    await confirmation.locator('.el-message-box__btns .el-button--primary').click()
     await dialog.waitFor({ state: 'hidden' })
   }
   const capture = async name => { const path = join(artifacts, name + '.png'); await page.screenshot({ path, animations: 'disabled' }); screenshots.push(path) }
@@ -108,9 +115,19 @@ try {
   // Keep the existing address, group, rate and label controls interoperable.
   await open()
   const section = label => dialog.locator('.batch-section').filter({ has: page.locator('strong').filter({ hasText: new RegExp('^' + label + '$') }) })
-  for (const label of ['节点地址', '权限组', '基础倍率']) await section(label).getByRole('switch').click()
-  await section('节点地址').locator('input').fill(' changed.test ')
-  await section('基础倍率').locator('input').fill('3.5')
+  for (const label of ['节点地址', '权限组', '基础倍率']) {
+    await section(label).locator('.el-switch').click()
+    assert.ok(await section(label).getByRole('switch').isChecked())
+  }
+  await section('节点地址').getByRole('textbox').fill(' changed.test ')
+  const rateInput = section('基础倍率').getByRole('spinbutton')
+  assert.equal(await rateInput.evaluate(el => el.disabled), false)
+  // Element Plus initializes aria-disabled once; exercise the enabled native input via its visible wrapper.
+  await section('基础倍率').locator('.el-input__wrapper').click()
+  await page.keyboard.press('ControlOrMeta+A')
+  await page.keyboard.type('3.5')
+  await page.keyboard.press('Tab')
+  assert.equal(Number(await rateInput.inputValue()), 3.5)
   await dialog.getByTestId('enable-batch-subscription-label').click()
   await dialog.getByTestId('clear-batch-subscription-label').click()
   await choose('enabled', '关闭')

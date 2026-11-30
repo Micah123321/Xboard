@@ -133,9 +133,11 @@ try {
           assert.ok(size.scrollWidth <= size.width + 1, stage + ' horizontal overflow: ' + JSON.stringify(size))
         }
         const requestAction = async (endpoint, action) => {
-          const response = page.waitForResponse(r => r.url().endsWith('/flux-entry/' + endpoint) && r.request().method() === 'POST')
-          await action()
-          assert.equal((await response).status(), 200)
+          const [response] = await Promise.all([
+            page.waitForResponse(r => r.url().endsWith('/flux-entry/' + endpoint) && r.request().method() === 'POST'),
+            action(),
+          ])
+          assert.equal(response.status(), 200)
           await idle()
         }
         if (!bootstrap) {
@@ -155,8 +157,11 @@ try {
             const primaryField = page.locator('.el-form-item').filter({ has: page.locator('.el-form-item__label').filter({ hasText: /^主入口$/ }) })
             await primaryField.locator('.el-select').click()
             await page.getByRole('option', { name: '198.51.100.21', exact: true }).click()
-            const acknowledge = page.getByRole('checkbox', { name: '我已核对每个节点，同意使用此候选池', exact: true })
-            if (await acknowledge.isVisible()) await acknowledge.check()
+            const acknowledge = page.locator('.el-checkbox').filter({ hasText: '我已核对每个节点，同意使用此候选池' })
+            if (await acknowledge.isVisible()) {
+              await acknowledge.click()
+              assert.ok(await acknowledge.getByRole('checkbox').isChecked())
+            }
             await requestAction('preview', () => page.getByRole('button', { name: '预览变更', exact: true }).click())
             const review = page.getByRole('region', { name: '变更预览', exact: true })
             await review.waitFor()
