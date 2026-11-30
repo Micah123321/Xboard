@@ -570,7 +570,7 @@ class Release:
         root = self.m['services']['web']['target']
         boot = 'require ' + json.dumps(root + '/vendor/autoload.php') + ';$app=require ' + json.dumps(root + '/bootstrap/app.php') + ';$app->make(\\Illuminate\\Contracts\\Console\\Kernel::class)->bootstrap();'
         wrapped = 'ini_set("display_errors","0");try{' + boot + code + '}catch(\\Throwable $e){exit(71);}'
-        args = ['--signal=TERM', '--kill-after=10', str(max(10, self.timeout - 20)), 'php', '-r', wrapped]
+        args = ['-s', 'TERM', '-k', '10', str(max(10, self.timeout - 20)), 'php', '-r', wrapped]
         if candidate:
             token = os.urandom(16).hex()
             name = self.m['project'] + '-release-' + token
