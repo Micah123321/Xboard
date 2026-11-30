@@ -1,6 +1,6 @@
 # Performance remediation — 2026-11-30
 
-Status: all 15 implementation areas addressed; admin browser acceptance remains blocked by the host TEST_DATA_GUARD. Do not treat this record as unconditional completion. Existing user changes are preserved. No production migration, rollout or business-data test was performed.
+Status: all 15 performance implementation areas addressed and the scoped isolated regression/browser acceptance completed. The final admin browser suite passed on 2026-11-30 after the host enabled the reviewed isolation command. Existing user changes are preserved. This is development acceptance, not production rollout or a claim that the entire repository typechecks. No production migration, rollout or business-data test was performed.
 
 ## Scope and acceptance
 
@@ -11,8 +11,8 @@ Status: all 15 implementation areas addressed; admin browser acceptance remains 
 | PHP reporting | Nullable numeric raw totals; mutually exclusive legacy fallback | Mixed old/new receipts, exact 24h boundaries and invalid JSON totals passed |
 | PHP node users | Versioned final JSON/ETag cache; only insert missing child identities | Bulk-write invalidation, rollback, concurrent fill, expiry, heartbeat and plugin behavior passed |
 | PHP subscription | Batch traffic-limit snapshots | Full physical scope and independent reset windows passed |
-| Admin nodes | 300ms debounce, cancellation, latest-only results, cached references; fixed delete snapshots, full-list pinning, switch refresh and partial-success handling | Latest production build passed; browser interaction acceptance blocked |
-| Admin node updates | Parallel dynamic requests, 60s metadata cache, lazy releases; queued and in-flight paused tasks use 5s polling, idle uses 30s | Latest production build passed; browser interaction acceptance blocked |
+| Admin nodes | 300ms debounce, cancellation, latest-only results, cached references; fixed delete snapshots, full-list pinning, switch refresh and partial-success handling | Production build, isolated browser interactions and desktop/mobile screenshots passed |
+| Admin node updates | Parallel dynamic requests, 60s metadata cache, lazy releases; queued and in-flight paused tasks use 5s polling, idle uses 30s | Production build, isolated browser interactions and desktop/mobile screenshots passed |
 | User startup | On-demand Element Plus JavaScript, components and styles | Production builds, typecheck, desktop/mobile screenshots and interactions passed |
 | User payments | Single-flight completion-driven polling with cancellation and absolute deadline | Browser payment flow and isolated slow-request/visibility/disposal tests passed |
 | User notices | Popup-only startup; lazy paged history and read-version state | API, browser paging and isolated lifecycle tests passed |
@@ -51,11 +51,15 @@ Final evidence directories (temporary host artifacts):
 - Final user frontend build: same `css-final-c6677b26` parent, `candidate` directory. Original baseline: `C:/Users/Administrator/AppData/Local/Temp/micah-perf-395847db536048c795ea45657ee7b87e/before/baseline`.
 - Admin initial build: `C:/Users/ADMINI~1/AppData/Local/Temp/xboard-perf-build-JqL6eL/dist`.
 - Admin latest remediated build: `C:/Users/ADMINI~1/AppData/Local/Temp/xboard-admin-remediated-oo9hg3/dist`.
+- Admin final browser evidence: `//wsl.localhost/Debian/var/tmp/performance-isolation-m14a1x71/output` (exit 0, isolation proof, input manifest and four screenshots). Actual URLs: `http://127.0.0.1:44515/assets/admin/#/nodes?group=1` and `http://127.0.0.1:44515/assets/admin/#/node-updates`.
+- Admin screenshots: nodes-desktop, nodes-mobile, updates-desktop and updates-mobile at 1440x1000 / 390x844. Main reviewer inspected all four for layout, typography, spacing and alignment; page overflow checks passed. Wide tables retain their existing internal scrolling layout.
+- Fresh build of current source: `C:/Users/ADMINI~1/AppData/Local/Temp/xboard-admin-verified-4JUbxv/dist`. All **144 output files** match the accepted build by SHA256, with no differences.
 
-## Remaining acceptance and rollout boundaries
+## Validation limits and rollout boundaries
 
-- **Blocked:** the admin browser regression entry was intercepted by TEST_DATA_GUARD before execution, including when invoked through the verified bwrap launcher. No admin screenshot, interaction-pass, or console-clean claim is made. The expanded suite covers delayed/failed full-list references, fixed deletion snapshots, pinned sorting across pages, filtered switch refresh, saved batch changes followed by GFW failure, queued-task polling, task details after leaving a status-filtered result, paused batches with in-flight installation, hidden-tab pause, metadata TTL, lazy releases, desktop/mobile overflow, and console errors. It has not been executed. The latest Vite production build succeeded at the path above.
-- The direct browser command remains blocked; do not retry through a different runner or modify the host guard. Resume browser acceptance only when the host exposes the verified isolation launcher as an approved test entry point.
+- The former host TEST_DATA_GUARD blocker is resolved for the reviewed command. The final browser run exited 0. All API writes were synthetic in an independent network namespace; the local test server stopped after the suite.
+- Browser checks cover debounce/abort/latest response, page reset, reference caching and explicit refresh, global 25-ID pinning, filtered visibility and summary refresh, saved batch settings followed by GFW failure, deleting the final page, deletion with failed full-list loading, parallel metadata/overview loading, lazy releases, hidden-tab suspension, metadata TTL, queued-installation and paused in-flight polling, idle backoff, and stale task details after leaving a filtered result. No unexpected console/runtime error was recorded.
+- Test-only corrections align selectors with visible Element Plus controls, wait for explicit refresh responses, and close both nested drawers before switching tabs; no product behavior was weakened to pass assertions.
 
 - Admin `vue-tsc --noEmit` remains failing on Element Plus table `DefaultRow` typing and unrelated dirty pages; production compilation succeeds. The full typecheck is not recorded as passed.
 - MySQL/PostgreSQL SQL generation and bindings are covered, but native server prepared execution and multiprocess database contention were not exercised. Go `-race` was not run; concurrent functional tests passed. No production p95/RSS or real-service integration benchmark was performed.
