@@ -114,6 +114,7 @@ try {
   assert.doesNotMatch(await details.innerText(), /已限额/)
   console.log('PASS authoritative snapshot ignores old proxy usage and suspension')
   await page.mouse.move(0, 0)
+  await details.waitFor({ state: 'hidden' })
   await page.setViewportSize({ width: 390, height: 844 })
   await edit()
   assert.match(await mode().innerText(), /双向收发估算/)
@@ -121,6 +122,10 @@ try {
   const box = await mode().boundingBox()
   assert.ok(box && box.x >= 0 && box.x + box.width <= 390)
   assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+  if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) {
+    await page.screenshot({ animations: 'disabled', path: join(artifacts, 'accounting-mobile-overflow.png') })
+    console.log('OVERFLOW_DIAGNOSTICS', await page.evaluate(() => [...document.querySelectorAll('body *')].map(el => ({ tag: el.tagName, cls: el.className, right: el.getBoundingClientRect().right, width: el.getBoundingClientRect().width, display: getComputedStyle(el).display })).filter(el => el.right > innerWidth + 1 && el.width > 0).slice(0, 25)))
+  }
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
   await mode().locator('.el-select').click()
   const option = page.getByRole('option', { name: '代理流量（上传 + 下载）', exact: true })
