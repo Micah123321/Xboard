@@ -77,6 +77,7 @@ class AdminRoute
             $router->get('/ai-topup/settings', [$aiTopup, 'settings']);
             $router->post('/ai-topup/settings', [$aiTopup, 'settings']);
             $router->get('/ai-topup/records', [$aiTopup, 'records']);
+            $router->get('/ai-topup/detail', [$aiTopup, 'detail']);
             $router->post('/ai-topup/reconcile', [$aiTopup, 'reconcile'])->middleware('throttle:30,1,ai-topup-admin-reconcile');
 
             // Config

@@ -39,5 +39,12 @@ export interface AiTopupOrder {
   gift_traffic_bytes: number
   last_error: string | null
 }
+export interface AiTopupOrderDetail extends AiTopupOrder {
+  code: string | null
+  attempts: number
+  next_attempt_at: number | null
+  lease_until: number | null
+  updated_at: number
+}
 export interface AiTopupFilters { current: number; page_size: number; user_id: string; trade_no: string; status: string; issue_status: string }
 export interface AiTopupRecords { records: AiTopupOrder[]; total: number; current: number; page_size: number }

@@ -28,6 +28,13 @@ class AiTopupController extends Controller
         return $this->success($this->service->records(null, $input))->header('Cache-Control', 'no-store');
     }
 
+    public function detail(Request $request)
+    {
+        $input = $request->validate(['id' => 'required|integer|min:1']);
+        return $this->success($this->service->adminDetail((int) $input['id']))
+            ->header('Cache-Control', 'no-store');
+    }
+
     public function reconcile(Request $request)
     {
         $input = $request->validate(['id' => 'required|integer|min:1']);

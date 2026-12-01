@@ -292,6 +292,21 @@ class AiTopupService
         return $result;
     }
 
+    public function adminDetail(int $id): array
+    {
+        $this->requireAvailable();
+        $order = AiTopupOrder::with('user')->findOrFail($id);
+
+        // Reading a stored code must never trigger fulfillment or change retry state.
+        return $this->serialize($order, false, true) + [
+            'code' => $order->code,
+            'attempts' => $order->attempts,
+            'next_attempt_at' => $order->next_attempt_at,
+            'lease_until' => $order->lease_until,
+            'updated_at' => $order->updated_at,
+        ];
+    }
+
     public function records(?User $user, array $filters): array
     {
         $page = max(1, min(1000000, (int) ($filters['current'] ?? 1)));

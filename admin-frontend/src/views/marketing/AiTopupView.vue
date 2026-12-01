@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { CopyDocument } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
-import { getAiTopupSettings, saveAiTopupSettings, getAiTopupRecords, reconcileAiTopup } from '@/api/aiTopup'
-import type { AiTopupSettings, AiTopupFilters, AiTopupRecords, AiTopupOrder } from '@/types/aiTopup'
+import { getAiTopupSettings, saveAiTopupSettings, getAiTopupRecords, getAiTopupDetail, reconcileAiTopup } from '@/api/aiTopup'
+import type { AiTopupSettings, AiTopupFilters, AiTopupRecords, AiTopupOrder, AiTopupOrderDetail } from '@/types/aiTopup'
 
 const settings = reactive<AiTopupSettings>({ enabled: false, provider_ready: false, tiers: [
   { min_usd: 0, unit_price_cny: '0.150' }, { min_usd: 1000, unit_price_cny: '0.145' }, { min_usd: 3000, unit_price_cny: '0.135' },
@@ -14,7 +15,11 @@ const loaded = ref(false), loadingSettings = ref(false), saving = ref(false), lo
 const settingsError = ref(''), saveError = ref(''), recordsError = ref(''), actionError = ref('')
 const tab = ref('settings'), busy = ref<number | null>(null)
 const ledger = ref<AiTopupRecords | null>(null)
-const detail = ref<AiTopupOrder | null>(null)
+const detailId = ref<number | null>(null)
+const detail = ref<AiTopupOrderDetail | null>(null)
+const detailError = ref('')
+const codeField = ref<HTMLTextAreaElement | null>(null)
+let detailVersion = 0
 const filters = reactive<AiTopupFilters>({ current: 1, page_size: 20, user_id: '', trade_no: '', status: '', issue_status: '' })
 let applied = { ...filters }, requestId = 0
 const statuses = { pending: '待支付', cancelled: '已取消', paid: '已支付' }
@@ -58,15 +63,61 @@ function search() {
   filters.current = 1; applied = { ...filters, trade_no: filters.trade_no.trim() }; void loadRecords()
 }
 function reset() { Object.assign(filters, { current: 1, user_id: '', trade_no: '', status: '', issue_status: '' }); search() }
+async function openDetail(id: number) {
+  const version = ++detailVersion
+  detailId.value = id
+  detail.value = null
+  detailError.value = ''
+  try {
+    const result = await getAiTopupDetail(id)
+    if (version !== detailVersion) return
+    if (result.id !== id) throw new Error('返回的订单与所选订单不符，请重试')
+    detail.value = result
+  } catch (e) {
+    if (version === detailVersion) detailError.value = errorText(e)
+  }
+}
+function closeDetail(done?: () => void) {
+  ++detailVersion
+  detailId.value = null
+  detail.value = null
+  detailError.value = ''
+  done?.()
+}
+async function copyCode() {
+  const code = detail.value?.code
+  if (!code) return
+  const version = detailVersion
+  try {
+    await navigator.clipboard.writeText(code)
+    if (version === detailVersion) ElMessage.success('兑换码已复制')
+  } catch {
+    if (version !== detailVersion) return
+    codeField.value?.focus()
+    codeField.value?.select()
+    ElMessage.warning('复制失败，请手动复制兑换码')
+  }
+}
 async function reconcile(row: AiTopupOrder) {
   if (busy.value != null) return
+  const version = detailVersion
   busy.value = row.id; actionError.value = ''
   try {
     await ElMessageBox.confirm('沿原订单核对提供方发放结果；不修改支付状态，也不生成新的支付记录。', '核对订单 ' + row.trade_no, { confirmButtonText: '开始核对', cancelButtonText: '取消', type: 'warning' })
-    detail.value = await reconcileAiTopup(row.id); await loadRecords(); ElMessage.success('订单核对完成')
+    const result = await reconcileAiTopup(row.id)
+    const label = issues[result.issue_status] || result.issue_status
+    if (['generating', 'reconciling', 'pending'].includes(result.issue_status)) {
+      ElMessage.warning('发放状态：' + label + '，请稍后查看详情')
+    } else {
+      ElMessage.success('发放状态：' + label)
+    }
+    // 核对期间若已关闭或改看其他订单，保留管理员当前的选择。
+    const refreshDetail = detailId.value === row.id || (detailId.value === null && version === detailVersion)
+    await Promise.all([loadRecords(), refreshDetail ? openDetail(row.id) : undefined])
   } catch (e) { if (e !== 'cancel' && e !== 'close') actionError.value = errorText(e) }
   finally { busy.value = null }
 }
+onBeforeUnmount(() => closeDetail())
 onMounted(() => { void loadSettings(); void loadRecords() })
 </script>
 
@@ -98,7 +149,7 @@ onMounted(() => { void loadSettings(); void loadRecords() })
           </ElForm>
         </ElTabPane>
         <ElTabPane label="充值订单" name="records">
-          <div class="heading"><div><h3>订单与发放记录</h3><p class="muted">仅核对原请求，不展示兑换码。横向滚动表格可查看完整订单。</p></div><ElButton :loading="loading" @click="loadRecords">刷新订单</ElButton></div>
+          <div class="heading"><div><h3>订单与发放记录</h3><p class="muted">核对沿用原请求，不修改订单支付状态。</p></div><ElButton :loading="loading" @click="loadRecords">刷新订单</ElButton></div>
           <div class="filters"><ElInput v-model="filters.user_id" aria-label="用户 ID" placeholder="用户 ID" clearable @keyup.enter="search" /><ElInput v-model="filters.trade_no" aria-label="订单号" placeholder="AIT 订单号" clearable @keyup.enter="search" /><ElSelect v-model="filters.status" aria-label="支付状态" placeholder="全部支付状态" clearable><ElOption v-for="(label, value) in statuses" :key="value" :label="label" :value="value" /></ElSelect><ElSelect v-model="filters.issue_status" aria-label="发放状态" placeholder="全部发放状态" clearable><ElOption v-for="(label, value) in issues" :key="value" :label="label" :value="value" /></ElSelect><ElButton type="primary" @click="search">查询</ElButton><ElButton @click="reset">重置</ElButton></div>
           <ElAlert v-if="recordsError" :title="recordsError" type="error" :closable="false"><ElButton link @click="loadRecords">重试订单</ElButton></ElAlert><ElAlert v-if="actionError" :title="actionError" type="error" :closable="false" />
           <ElTable v-loading="loading" :data="ledger?.records || []" empty-text="暂无充值订单" stripe>
@@ -107,16 +158,81 @@ onMounted(() => { void loadSettings(); void loadRecords() })
             <ElTableColumn label="支付 / 发放" min-width="130"><template #default="{ row }"><ElTag :type="row.status === 'paid' ? 'success' : 'info'">{{ statuses[row.status as keyof typeof statuses] || row.status }}</ElTag><div class="muted">{{ issues[row.issue_status as keyof typeof issues] || row.issue_status }}</div></template></ElTableColumn>
             <ElTableColumn label="赠送流量" min-width="150"><template #default="{ row }">{{ traffic(row.gift_traffic_bytes) }}<div class="muted">{{ row.traffic_activated_at ? '已启用 · ' + time(row.traffic_activated_at) : row.status === 'paid' ? '待用户启用' : '支付后可用' }}</div></template></ElTableColumn>
             <ElTableColumn label="创建 / 待付截止" min-width="185"><template #default="{ row }">{{ time(row.created_at) }}<div class="muted">{{ time(row.expires_at) }}</div></template></ElTableColumn>
-            <ElTableColumn label="操作" min-width="165"><template #default="{ row }"><ElButton link type="primary" @click="detail = row as AiTopupOrder">详情</ElButton><ElButton link type="primary" :disabled="busy != null || row.status !== 'paid'" @click="reconcile(row as AiTopupOrder)">核对原请求</ElButton></template></ElTableColumn>
+            <ElTableColumn label="操作" min-width="210"><template #default="{ row }"><ElButton link type="primary" @click="openDetail(row.id)">详情 / 兑换码</ElButton><ElButton link type="primary" :disabled="busy != null || row.status !== 'paid'" @click="reconcile(row as AiTopupOrder)">核对原请求</ElButton></template></ElTableColumn>
           </ElTable>
           <div class="pager"><span class="muted">共 {{ ledger?.total || 0 }} 笔 · 每页 20 笔</span><ElPagination v-model:current-page="filters.current" :page-size="20" :total="ledger?.total || 0" :pager-count="5" layout="prev, pager, next" @current-change="loadRecords" /></div>
         </ElTabPane>
       </ElTabs>
     </section>
-    <ElDialog :model-value="!!detail" title="充值订单详情" width="min(620px, 94vw)" @close="detail = null"><dl v-if="detail" class="details"><dt>订单号</dt><dd>{{ detail.trade_no }}</dd><dt>单价</dt><dd>{{ detail.unit_price_cny }} CNY/USD</dd><dt>支付时间</dt><dd>{{ time(detail.paid_at) }}</dd><dt>发放时间</dt><dd>{{ time(detail.issued_at) }}</dd><dt>兑换时间</dt><dd>{{ time(detail.redeemed_at) }}</dd><dt>流量启用</dt><dd>{{ time(detail.traffic_activated_at) }}</dd><dt>最近错误</dt><dd>{{ detail.last_error || '无' }}</dd></dl></ElDialog>
+    <ElDialog :model-value="detailId !== null" :before-close="closeDetail" title="充值订单详情" width="min(620px, 94vw)" top="6vh">
+      <div v-if="detailError" role="alert">
+        <ElAlert :title="detailError" type="error" show-icon :closable="false" />
+        <ElButton class="detail-retry" @click="detailId !== null && openDetail(detailId)">重试详情</ElButton>
+      </div>
+      <div v-else-if="detail" class="order-detail">
+        <div class="detail-summary">
+          <div><span class="muted">订单号</span><strong>{{ detail.trade_no }}</strong></div>
+          <div class="detail-tags">
+            <ElTag :type="detail.status === 'paid' ? 'success' : 'info'">支付：{{ statuses[detail.status] || detail.status }}</ElTag>
+            <ElTag :type="detail.issue_status === 'revoked' ? 'danger' : detail.issue_status === 'issued' || detail.issue_status === 'redeemed' ? 'success' : 'warning'">发放：{{ issues[detail.issue_status] || detail.issue_status }}</ElTag>
+          </div>
+        </div>
+        <section class="detail-code" aria-labelledby="topup-code-label">
+          <div class="code-heading">
+            <h3 id="topup-code-label">兑换码</h3>
+            <ElButton v-if="detail.code" link type="primary" :icon="CopyDocument" @click="copyCode">复制兑换码</ElButton>
+          </div>
+          <textarea v-if="detail.code" ref="codeField" class="code-value" aria-labelledby="topup-code-label" :value="detail.code" rows="2" readonly spellcheck="false" />
+          <p v-else class="muted">本地未保存兑换码。</p>
+          <p v-if="detail.code && detail.issue_status === 'revoked'" class="revoked-note">兑换码已停用，不可使用。</p>
+        </section>
+        <section>
+          <h3>订单信息</h3>
+          <dl class="detail-facts">
+            <div><dt>订单 ID</dt><dd>#{{ detail.id }}</dd></div>
+            <div><dt>支付方式 ID</dt><dd>{{ detail.payment_id ?? '—' }}</dd></div>
+            <div class="detail-user"><dt>用户</dt><dd>#{{ detail.user_id }}<template v-if="detail.email"> · {{ detail.email }}</template></dd></div>
+            <div><dt>面额 / 单价</dt><dd>{{ detail.amount_usd }} USD · {{ detail.unit_price_cny }} CNY/USD</dd></div>
+            <div><dt>本金 / 手续费</dt><dd>{{ money(detail.total_amount) }} / {{ money(detail.handling_amount) }}</dd></div>
+            <div><dt>赠送流量</dt><dd>{{ traffic(detail.gift_traffic_bytes) }}</dd></div>
+            <div><dt>创建时间</dt><dd>{{ time(detail.created_at) }}</dd></div>
+            <div><dt>待付截止</dt><dd>{{ time(detail.expires_at) }}</dd></div>
+            <div><dt>支付时间</dt><dd>{{ time(detail.paid_at) }}</dd></div>
+            <div><dt>发放时间</dt><dd>{{ time(detail.issued_at) }}</dd></div>
+            <div><dt>兑换时间</dt><dd>{{ time(detail.redeemed_at) }}</dd></div>
+            <div><dt>流量启用</dt><dd>{{ time(detail.traffic_activated_at) }}</dd></div>
+          </dl>
+        </section>
+        <section class="diagnostics">
+          <h3>重试诊断</h3>
+          <dl class="detail-facts">
+            <div><dt>尝试次数</dt><dd>{{ detail.attempts }}</dd></div>
+            <div><dt>下次重试</dt><dd>{{ time(detail.next_attempt_at) }}</dd></div>
+            <div><dt>租约截止</dt><dd>{{ time(detail.lease_until) }}</dd></div>
+            <div><dt>最近更新</dt><dd>{{ time(detail.updated_at) }}</dd></div>
+            <div class="last-error"><dt>最近错误</dt><dd>{{ detail.last_error || '无' }}</dd></div>
+          </dl>
+        </section>
+      </div>
+      <div v-else-if="detailId !== null" role="status" aria-live="polite">
+        <p class="muted">正在加载订单详情…</p><ElSkeleton animated :rows="3" />
+      </div>
+    </ElDialog>
   </div>
 </template>
 
 <style scoped>
-.topup-page{display:grid;gap:20px;min-width:0}.workspace{min-width:0;padding:8px 24px 24px;border:1px solid var(--xboard-border);border-radius:16px;background:var(--xboard-surface)}.config-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:36px;padding:20px 0}.config-grid>div{min-width:0}h3{font-size:16px;margin:0 0 14px;color:var(--xboard-text-strong)}.muted,aside p{color:var(--xboard-text-muted);font-size:13px;line-height:1.7}.fields{display:grid;grid-template-columns:1fr 1fr;gap:16px}.fields :deep(.el-input-number){width:100%}.note{padding:16px;background:#eff6ff;border-radius:10px;color:#486280;font-size:13px;line-height:1.9}.policy{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:20px;font-size:14px}.policy strong{text-align:right}aside{padding:20px;margin-top:22px;border:1px solid var(--xboard-border);border-radius:12px;background:#f8fafc}a{color:var(--el-color-primary);text-decoration:none;font-size:14px}.warning{color:#b7791f}.tier-head,.tier-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 40px;gap:10px;align-items:center;margin-bottom:12px}.tier-head{font-size:12px;color:var(--xboard-text-muted)}.tier-row :deep(.el-input-number){width:100%}.add-tier{width:100%;margin-top:4px}.save-bar,.heading,.pager{display:flex;align-items:center;justify-content:space-between;gap:16px}.save-bar{border-top:1px solid var(--xboard-border);padding-top:20px;margin-top:20px}.heading{margin:20px 0}.heading p{margin:0}.filters{display:flex;flex-wrap:wrap;gap:12px;margin:20px 0}.filters :deep(.el-input),.filters :deep(.el-select){width:180px}.filters .el-button+.el-button{margin-left:0}.pager{justify-content:flex-end;flex-wrap:wrap;margin-top:20px}.details{display:grid;grid-template-columns:90px 1fr;gap:16px}.details dt{color:var(--xboard-text-muted)}.details dd{margin:0;overflow-wrap:anywhere}.topup-page :deep(.el-tabs__item){height:54px}.topup-page :deep(.el-table .cell){overflow-wrap:anywhere}.topup-page :deep(.el-alert){margin-bottom:14px}@media(max-width:1100px){.config-grid{grid-template-columns:1fr}}@media(max-width:600px){.workspace{padding:4px 14px 18px}.fields{grid-template-columns:1fr;gap:0}.heading{flex-wrap:wrap}.filters :deep(.el-input),.filters :deep(.el-select){width:100%}.save-bar{align-items:stretch;flex-direction:column}.pager{justify-content:center}.config-grid{gap:24px}aside{padding:16px}.tier-row,.tier-head{gap:6px}.topup-page :deep(.el-pagination){padding:0}}
+.topup-page{display:grid;gap:20px;min-width:0}.workspace{min-width:0;padding:8px 24px 24px;border:1px solid var(--xboard-border);border-radius:16px;background:var(--xboard-surface)}.config-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:36px;padding:20px 0}.config-grid>div{min-width:0}h3{font-size:16px;margin:0 0 14px;color:var(--xboard-text-strong)}.muted,aside p{color:var(--xboard-text-muted);font-size:13px;line-height:1.7}.fields{display:grid;grid-template-columns:1fr 1fr;gap:16px}.fields :deep(.el-input-number){width:100%}.note{padding:16px;background:#eff6ff;border-radius:10px;color:#486280;font-size:13px;line-height:1.9}.policy{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:20px;font-size:14px}.policy strong{text-align:right}aside{padding:20px;margin-top:22px;border:1px solid var(--xboard-border);border-radius:12px;background:#f8fafc}a{color:var(--el-color-primary);text-decoration:none;font-size:14px}.warning{color:#b7791f}.tier-head,.tier-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 40px;gap:10px;align-items:center;margin-bottom:12px}.tier-head{font-size:12px;color:var(--xboard-text-muted)}.tier-row :deep(.el-input-number){width:100%}.add-tier{width:100%;margin-top:4px}.save-bar,.heading,.pager{display:flex;align-items:center;justify-content:space-between;gap:16px}.save-bar{border-top:1px solid var(--xboard-border);padding-top:20px;margin-top:20px}.heading{margin:20px 0}.heading p{margin:0}.filters{display:flex;flex-wrap:wrap;gap:12px;margin:20px 0}.filters :deep(.el-input),.filters :deep(.el-select){width:180px}.filters .el-button+.el-button{margin-left:0}.pager{justify-content:flex-end;flex-wrap:wrap;margin-top:20px}.topup-page :deep(.el-tabs__item){height:54px}.topup-page :deep(.el-table .cell){overflow-wrap:anywhere}.topup-page :deep(.el-alert){margin-bottom:14px}@media(max-width:1100px){.config-grid{grid-template-columns:1fr}}@media(max-width:600px){.workspace{padding:4px 14px 18px}.fields{grid-template-columns:1fr;gap:0}.heading{flex-wrap:wrap}.filters :deep(.el-input),.filters :deep(.el-select){width:100%}.save-bar{align-items:stretch;flex-direction:column}.pager{justify-content:center}.config-grid{gap:24px}aside{padding:16px}.tier-row,.tier-head{gap:6px}.topup-page :deep(.el-pagination){padding:0}}
+.order-detail{display:grid;gap:20px;color:var(--xboard-text-strong)}
+.detail-summary,.code-heading,.detail-tags{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.detail-summary,.code-heading{justify-content:space-between}
+.detail-summary strong{display:block;overflow-wrap:anywhere}.order-detail h3{margin:0;font-size:14px}
+.detail-code{padding:12px 16px;border:1px solid var(--xboard-border);border-radius:8px;background:var(--el-fill-color-lighter)}
+.detail-code p{margin:8px 0 0}.revoked-note{color:var(--el-color-danger);font-weight:600}
+.code-value{display:block;box-sizing:border-box;width:100%;margin-top:8px;padding:8px 10px;border:1px solid var(--xboard-border);border-radius:4px;background:var(--xboard-surface);color:inherit;font:14px/1.5 ui-monospace,monospace;resize:vertical}
+.code-value:focus-visible{outline:2px solid var(--el-color-primary);outline-offset:1px}
+.detail-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 20px;margin:10px 0 0;line-height:1.5}
+.detail-facts dt{font-size:12px;color:var(--xboard-text-muted)}.detail-facts dd{margin:2px 0 0;overflow-wrap:anywhere}.last-error{grid-column:1/-1}
+.diagnostics{padding-top:14px;border-top:1px solid var(--xboard-border)}.detail-retry{margin-top:10px}
+@media(max-width:600px){.detail-summary{align-items:flex-start;flex-direction:column}.detail-facts{column-gap:12px}.detail-user{grid-column:1/-1}.detail-code{padding:12px}}
 </style>

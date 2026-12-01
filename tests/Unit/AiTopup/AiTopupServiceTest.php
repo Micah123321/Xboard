@@ -406,6 +406,62 @@ class AiTopupServiceTest extends TestCase
         self::assertSame('200', $this->service->overview($this->user)['issued_amount_usd']);
     }
 
+    public function test_admin_detail_reads_stored_codes_without_fulfillment_or_writes(): void
+    {
+        $order = $this->paidOrder();
+        $this->service->fulfill($order->id);
+        foreach (['issued', 'redeemed', 'revoked'] as $status) {
+            $order->refresh()->update(['issue_status' => $status, 'next_attempt_at' => time() - 60]);
+            $before = $order->fresh()->getRawOriginal();
+            $calls = $this->client->calls;
+            Bus::fake();
+            $writes = [];
+            DB::listen(function ($query) use (&$writes) {
+                if (preg_match('/^\s*(insert|update|delete|replace)\b/i', $query->sql)) $writes[] = $query->sql;
+            });
+            $detail = $this->service->adminDetail($order->id);
+            self::assertSame('fixture-code-1', $detail['code']);
+            self::assertSame($status, $detail['issue_status']);
+            self::assertSame($this->user->email, $detail['email']);
+            self::assertSame($order->attempts, $detail['attempts']);
+            self::assertSame($order->next_attempt_at, $detail['next_attempt_at']);
+            self::assertSame($before, $order->fresh()->getRawOriginal());
+            self::assertSame($calls, $this->client->calls);
+            self::assertSame([], $writes);
+            Bus::assertNothingDispatched();
+            foreach (['bridge_token', 'bridge_url', 'external_ref', 'lease_token', 'checkout_payload', 'payment_receipts'] as $secret) {
+                self::assertArrayNotHasKey($secret, $detail);
+            }
+        }
+    }
+
+    public function test_admin_detail_does_not_issue_or_expire_unresolved_orders(): void
+    {
+        $order = $this->order();
+        foreach (['pending', 'cancelled', 'paid'] as $paymentStatus) {
+            $order->update(['status' => $paymentStatus, 'issue_status' => 'reconciling',
+                'expires_at' => time() - 120, 'next_attempt_at' => time() - 60, 'attempts' => 7]);
+            $before = $order->fresh()->getRawOriginal();
+            Bus::fake();
+            for ($i = 0; $i < 2; $i++) {
+                $detail = $this->service->adminDetail($order->id);
+                self::assertNull($detail['code']);
+                self::assertSame(7, $detail['attempts']);
+                self::assertSame($paymentStatus, $detail['status']);
+                self::assertSame($before, $order->fresh()->getRawOriginal());
+            }
+            self::assertSame([], $this->client->calls);
+            Bus::assertNothingDispatched();
+        }
+    }
+
+    public function test_admin_detail_missing_order_does_not_return_another_orders_code(): void
+    {
+        $this->service->fulfill($this->paidOrder()->id);
+        $this->expectException(\Illuminate\Database\Eloquent\ModelNotFoundException::class);
+        $this->service->adminDetail(999999);
+    }
+
     public function test_timeout_after_remote_commit_is_recovered_with_get_and_no_second_post(): void
     {
         $order = $this->paidOrder(); $this->client->loseResponse = true;
