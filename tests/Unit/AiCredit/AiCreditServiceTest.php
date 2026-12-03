@@ -160,6 +160,24 @@ class AiCreditServiceTest extends TestCase
         self::assertSame(1, AiCreditPolicy::amountCents(1, '0.005'));
     }
 
+    public function test_plan_benefit_requires_a_subscription_price_above_the_configured_threshold(): void
+    {
+        $this->plan->transfer_enable = 2;
+        $this->plan->prices = [Plan::PERIOD_ONETIME => '1.99'];
+        self::assertFalse($this->service->planBenefit($this->plan)['enabled']);
+
+        $plan = ['id' => $this->plan->id, 'transfer_enable' => 200];
+        foreach ([[], [Plan::PERIOD_RESET_TRAFFIC => '31.90'], [Plan::PERIOD_ONETIME => '15.00', Plan::PERIOD_RESET_TRAFFIC => '31.90']] as $prices) {
+            self::assertFalse($this->service->planBenefit($plan + ['prices' => $prices])['enabled']);
+        }
+        $plan['prices'] = [Plan::PERIOD_MONTHLY => '1.99', Plan::PERIOD_YEARLY => '15.01'];
+        $benefit = $this->service->planBenefit($plan);
+        self::assertTrue($benefit['enabled']);
+        self::assertSame('10.00', $benefit['amount_usd']);
+        $this->enable(['min_paid_cents' => 1501]);
+        self::assertFalse($this->service->planBenefit($plan)['enabled']);
+    }
+
     public function test_strict_payment_boundary_excludes_fees_and_balance_by_default(): void
     {
         foreach ([0, 1499, 1500] as $amount) {

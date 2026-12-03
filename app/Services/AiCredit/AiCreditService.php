@@ -128,8 +128,16 @@ class AiCreditService
     public function planBenefit(Plan|array $plan): array
     {
         $settings = $this->settings();
+        $hasEligiblePrice = false;
+        foreach (Plan::LEGACY_PERIOD_MAPPING as $period) {
+            $price = $plan['prices'][$period] ?? null;
+            if ($period !== Plan::PERIOD_RESET_TRAFFIC && is_numeric($price) && (int) ($price * 100) > $settings['min_paid_cents']) {
+                $hasEligiblePrice = true;
+                break;
+            }
+        }
         return [
-            'enabled' => $this->active($settings) && (!$settings['plan_ids'] || in_array((int) $plan['id'], $settings['plan_ids'], true)),
+            'enabled' => $hasEligiblePrice && $this->active($settings) && (!$settings['plan_ids'] || in_array((int) $plan['id'], $settings['plan_ids'], true)),
             'amount_usd' => AiCreditPolicy::money(AiCreditPolicy::amountCents((int) $plan['transfer_enable'], $settings['rate_usd_per_gb'])),
             'rate_usd_per_gb' => $settings['rate_usd_per_gb'], 'min_paid_cents' => $settings['min_paid_cents'],
         ];
