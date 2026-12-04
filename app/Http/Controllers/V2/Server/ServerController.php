@@ -36,7 +36,8 @@ class ServerController extends Controller
         }
 
         return response()->json([
-            'websocket' => $websocket
+            'websocket' => $websocket,
+            'host_status' => ['enabled' => true],
         ]);
     }
 

@@ -6,6 +6,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import type { TableInstance } from 'element-plus'
 import {
   Connection,
+  CopyDocument,
   Delete,
   MoreFilled,
   Plus,
@@ -20,6 +21,7 @@ import {
   copyNode,
   deleteNode,
   fetchAllNodes,
+  fetchNodeInstallCommand,
   fetchNodesPaginated,
   fetchNodeRoutes,
   getServerGroups,
@@ -31,12 +33,15 @@ import {
 import type {
   AdminNodeBatchUpdatePayload,
   AdminNodeItem,
+  NodeInstallResult,
   AdminNodeRouteItem,
   AdminPlanListItem,
   AdminServerGroupItem,
   AdminSubscriptionLabel,
   ApiResponse,
 } from '@/types/api'
+import { copyToClipboard } from '@/utils/clipboard'
+import NodeInstallDialog from '@/components/nodes/NodeInstallDialog.vue'
 import NodeBatchEditDialog from './NodeBatchEditDialog.vue'
 import NodeEditorDialog from './NodeEditorDialog.vue'
 import NodeSortableHeader from './NodeSortableHeader.vue'
@@ -59,6 +64,7 @@ import {
   getNodeVisibilityDisabledReason,
   getNodeTrafficLimitDetail,
   getNodeTrafficDetails,
+  getMachineTrafficDetails,
   getNodeTypeLabel,
   type NodeRelationFilter,
   type NodeGfwFilter,
@@ -99,6 +105,9 @@ const NODE_SORTABLE_COLUMNS: Record<NodeSortField, NodeSortableColumn> = {
 const route = useRoute()
 const router = useRouter()
 const tableRef = ref<TableInstance>()
+const proxyTrafficNodeId = ref<number | null>(null)
+const trafficTrigger = window.matchMedia('(hover: none)').matches ? 'click' : 'hover'
+const sampleTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
 const loading = ref(false)
 const pageError = ref('')
 const allNodesError = ref('')
@@ -134,6 +143,39 @@ const switchingIds = ref<number[]>([])
 const autoSwitchingIds = ref<number[]>([])
 const gfwSwitchingIds = ref<number[]>([])
 const workingIds = ref<number[]>([])
+const installLoadingId = ref<number | null>(null)
+const installDialog = ref<{ name: string; result: NodeInstallResult } | null>(null)
+let installController: AbortController | undefined
+
+function canInstallNode(node: AdminNodeItem) {
+  return node.type !== 'snell' && (node.is_online === 0 || !node.installation_discovery?.discovered)
+}
+
+async function installNode(node: AdminNodeItem) {
+  if (installLoadingId.value === node.id) return
+  installController?.abort()
+  const { signal } = installController = new AbortController()
+  installLoadingId.value = node.id
+  try {
+    const result = await fetchNodeInstallCommand(node.id, undefined, signal)
+    if (signal.aborted) return
+    if (result.command) {
+      const copied = await copyToClipboard(result.command, signal)
+      if (signal.aborted) return
+      if (copied) {
+        ElMessage.success('安装命令已复制，请在节点实际服务器执行')
+        return
+      }
+    } else if (!result.needs_configuration) {
+      throw new Error('安装命令为空')
+    }
+    installDialog.value = { name: node.name, result }
+  } catch {
+    if (!signal.aborted) ElMessage.error('获取安装命令失败，请重试')
+  } finally {
+    if (!signal.aborted) installLoadingId.value = null
+  }
+}
 const editorVisible = ref(false)
 const editorMode = ref<NodeDialogMode>('create')
 const activeNode = ref<AdminNodeItem | null>(null)
@@ -863,6 +905,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true
+  installController?.abort()
+  installDialog.value = null
   stopPage()
   allNodesController?.abort()
   referenceController?.abort()
@@ -1177,9 +1221,13 @@ watch(
             <div class="node-cell">
               <ElPopover
                 placement="right-start"
-                trigger="hover"
                 popper-class="node-traffic-popover"
-                :width="420"
+                :trigger="trafficTrigger"
+                :enterable="true"
+                :hide-after="250"
+                width="min(420px, calc(100vw - 24px))"
+                :fallback-placements="['left-start', 'bottom', 'top']"
+                @before-enter="proxyTrafficNodeId = null"
               >
                 <template #reference>
                   <button class="node-cell__main node-name-trigger" type="button">
@@ -1214,27 +1262,47 @@ watch(
                     </article>
                   </section>
                   <section class="node-detail-section">
-                    <header class="node-detail-section__header">代理流量统计</header>
-                    <article
-                      v-for="traffic in getNodeTrafficDetails(row as AdminNodeItem)"
-                      :key="`${row.id}-${traffic.key}`"
-                      class="node-traffic-row"
-                    >
-                      <div class="node-traffic-row__summary">
-                        <span>{{ traffic.label }}</span>
-                        <strong>{{ traffic.total }}</strong>
+                    <header class="node-detail-section__header">
+                      <span>流量统计</span>
+                      <div class="traffic-switch" role="group" aria-label="流量统计口径">
+                        <button type="button" :aria-pressed="proxyTrafficNodeId !== row.id" @click="proxyTrafficNodeId = null">机器实际流量</button>
+                        <button type="button" :aria-pressed="proxyTrafficNodeId === row.id" @click="proxyTrafficNodeId = row.id">代理流量</button>
                       </div>
-                      <div class="node-traffic-row__split">
-                        <span>上行 {{ traffic.upload }}</span>
-                        <span>下行 {{ traffic.download }}</span>
-                      </div>
-                    </article>
+                    </header>
+                    <template v-if="proxyTrafficNodeId !== row.id">
+                      <p v-if="(row.machine_traffic_id ?? row.machine_id) == null" class="traffic-note">此节点未绑定机器。</p>
+                      <template v-else>
+                        <p class="traffic-note">机器 #{{ row.machine_traffic_id ?? row.machine_id }} · 同机节点共享此统计，请勿累加。</p>
+                        <p v-if="!row.machine_traffic_stats" class="traffic-note">机器尚未上报流量。</p>
+                        <template v-else>
+                          <div class="traffic-dates">
+                            <span>统计始于 {{ sampleTime.format(row.machine_traffic_stats.started_at * 1000) }}</span>
+                            <span>最近采样 {{ sampleTime.format(row.machine_traffic_stats.sampled_at * 1000) }}</span>
+                          </div>
+                          <p v-if="!row.machine_traffic_stats.today && !row.machine_traffic_stats.yesterday && !row.machine_traffic_stats.month && !row.machine_traffic_stats.total" class="traffic-note">暂无可比较采样，待后续上报。</p>
+                        </template>
+                      </template>
+                    </template>
+                    <table v-if="proxyTrafficNodeId === row.id || ((row.machine_traffic_id ?? row.machine_id) != null && row.machine_traffic_stats)" class="traffic-periods" :aria-label="proxyTrafficNodeId === row.id ? '代理流量统计' : '机器实际流量统计'">
+                      <thead><tr>
+                        <th scope="col">周期</th>
+                        <th scope="col">{{ proxyTrafficNodeId === row.id ? '上行' : '出站' }}</th>
+                        <th scope="col">{{ proxyTrafficNodeId === row.id ? '下行' : '入站' }}</th>
+                        <th scope="col">合计</th>
+                      </tr></thead>
+                      <tbody>
+                        <tr v-for="traffic in (proxyTrafficNodeId === row.id ? getNodeTrafficDetails(row as AdminNodeItem) : getMachineTrafficDetails(row as AdminNodeItem))" :key="traffic.key">
+                          <th scope="row">{{ traffic.label }}<small v-if="traffic.quality">{{ traffic.quality }}</small></th>
+                          <td>{{ traffic.upload }}</td><td>{{ traffic.download }}</td><td>{{ traffic.total }}</td>
+                        </tr>
+                      </tbody>
+                    </table>
                     <article
-                      v-if="getNodeTrafficLimitDetail(row as AdminNodeItem).enabled"
+                      v-if="proxyTrafficNodeId === row.id && getNodeTrafficLimitDetail(row as AdminNodeItem).enabled"
                       class="node-traffic-row node-traffic-row--limit"
                     >
                       <div class="node-traffic-row__summary">
-                        <span>月额度</span>
+                        <span>代理月额度</span>
                         <strong>{{ getNodeTrafficLimitDetail(row as AdminNodeItem).used }} / {{ getNodeTrafficLimitDetail(row as AdminNodeItem).limit }}</strong>
                       </div>
                       <div class="node-traffic-row__split">
@@ -1325,6 +1393,11 @@ watch(
                   </ElTag>
                 </ElTooltip>
                 <span>{{ getNodeTypeLabel(row.type) }}</span>
+                <ElButton
+                  v-if="canInstallNode(row as AdminNodeItem)" class="install-inline"
+                  link type="primary" :icon="CopyDocument" :loading="installLoadingId === row.id"
+                  @click.stop="installNode(row as AdminNodeItem)"
+                >安装命令</ElButton>
               </div>
             </div>
           </template>
@@ -1458,6 +1531,8 @@ watch(
                 </ElDropdownMenu>
               </template>
             </ElDropdown>
+            <ElButton v-if="canInstallNode(row as AdminNodeItem)" class="install-mobile" link type="primary"
+              :loading="installLoadingId === row.id" @click.stop="installNode(row as AdminNodeItem)">安装命令</ElButton>
           </template>
         </ElTableColumn>
 
@@ -1499,6 +1574,12 @@ watch(
       </footer>
     </section>
 
+    <NodeInstallDialog
+      v-if="installDialog" :key="installDialog.result.node_id"
+      :node-name="installDialog.name" :initial="installDialog.result"
+      @close="installDialog = null"
+    />
+
     <NodeEditorDialog
       v-model:visible="editorVisible"
       :mode="editorMode"
@@ -1536,6 +1617,12 @@ watch(
 </template>
 
 <style scoped>
+.install-mobile.el-button { display: none; }
+@media (max-width: 700px) {
+  .install-inline.el-button { display: none; }
+  .install-mobile.el-button { display: flex; padding: 2px 0; min-height: 28px; }
+}
+
 .nodes-page {
   display: grid;
   gap: 16px;
@@ -1831,6 +1918,10 @@ watch(
 
 :global(.node-traffic-popover .node-traffic-card) {
   display: grid;
+  box-sizing: border-box;
+  max-height: min(680px, calc(100dvh - 28px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
   gap: 10px;
   padding: 14px;
   color: #1d1d1f;
@@ -1849,6 +1940,7 @@ watch(
 }
 
 :global(.node-traffic-card__header strong) {
+  overflow-wrap: anywhere;
   color: #1d1d1f;
   font-size: 15px;
   line-height: 1.25;
@@ -1917,6 +2009,65 @@ watch(
 :global(.node-traffic-row--limit) {
   background: #fff7ed;
 }
+
+.traffic-switch {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 7px;
+  background: #f0f1f3;
+}
+
+.traffic-switch button {
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  padding: 5px 9px;
+  color: #525257;
+  font: inherit;
+  cursor: pointer;
+}
+
+.traffic-switch button[aria-pressed='true'] {
+  background: white;
+  color: #005fbb;
+  box-shadow: 0 1px 3px #0002;
+}
+
+.traffic-note, .traffic-dates {
+  margin: 0 2px;
+  color: #55565c;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.traffic-dates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+}
+
+.traffic-periods {
+  width: 100%;
+  border-spacing: 0;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #f5f5f7;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.traffic-periods th, .traffic-periods td {
+  padding: 5px 8px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.traffic-periods th:first-child { text-align: left; }
+.traffic-periods thead th { color: #57575c; background: #ebedf0; font-weight: 500; }
+.traffic-periods tbody th { font-weight: 500; }
+.traffic-periods tbody tr + tr > * { border-top: 1px solid #e1e2e6; }
+.traffic-periods td:last-child { font-weight: 600; color: #005fbb; }
+.traffic-periods small { display: block; font-size: 11px; color: #81500a; }
 
 :global(.node-gfw-stat-grid) {
   display: grid;
@@ -1991,6 +2142,20 @@ watch(
   .toolbar-actions {
     justify-content: flex-end;
     flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 767px) and (hover: none) {
+  /* A tall detail card has no room beside its trigger on a narrow screen. */
+  :global(.node-traffic-popover) {
+    position: fixed !important;
+    inset: auto 0 14px !important;
+    margin-inline: auto;
+    transform: none !important;
+  }
+
+  :global(.node-traffic-popover .el-popper__arrow) {
+    display: none;
   }
 }
 

@@ -107,6 +107,24 @@ class NodeUpdateServiceTest extends TestCase
         return ['id'=>$request['installation_id'],'token'=>$request['agent_token'],'request'=>$request];
     }
 
+    public function testLegacyInstallationSurvivesAutomaticSameHostBinding(): void
+    {
+        DB::table('v2_server')->whereIn('id', [1, 2])->update(['machine_id' => null]);
+        $scope = ['kind' => 'legacy', 'node_ids' => [1, 2]];
+        $installation = $this->enrollment(1, $scope);
+        $this->service->poll($installation['token'], $this->report($installation));
+        $before = $this->service->q('installations')->findOrFail($installation['id']);
+
+        DB::table('v2_server')->whereIn('id', [1, 2])->update(['machine_id' => 1]);
+        $this->service->validateScope($scope);
+        $this->service->poll($installation['token'], $this->report($installation));
+        $after = $this->service->q('installations')->findOrFail($installation['id']);
+        self::assertSame($before->id, $after->id);
+        self::assertSame($before->scope, $after->scope);
+        self::assertSame($before->revision, $after->revision);
+        self::assertNull($after->revoked_at);
+    }
+
     private function report(array $i,array $overrides=[]): array
     {
         return array_replace(['protocol_version'=>1,'installation_id'=>$i['id'],'versions'=>['mi_node'=>'v1.2.2','xbctl'=>'v1.2.2'],

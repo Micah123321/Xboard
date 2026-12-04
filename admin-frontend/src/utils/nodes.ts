@@ -39,6 +39,7 @@ export interface NodeTrafficDetail {
   upload: string
   download: string
   total: string
+  quality?: string
 }
 
 export interface NodeTrafficLimitDetail {
@@ -341,6 +342,23 @@ export function formatNodeRate(rate?: number | null): string {
   return `${normalized.toFixed(2)} x`
 }
 
+const trafficPeriods = [
+  ['today', '今日'], ['yesterday', '昨日'], ['month', '本月'], ['total', '累计'],
+] as const
+
+export function getMachineTrafficDetails(node: AdminNodeItem): NodeTrafficDetail[] {
+  return trafficPeriods.map(([key, label]) => {
+    const period = node.machine_traffic_stats?.[key]
+    return {
+      key, label,
+      upload: period ? formatTrafficBytes(period.upload) : '—',
+      download: period ? formatTrafficBytes(period.download) : '—',
+      total: period ? formatTrafficBytes(period.total) : '—',
+      quality: period ? [period.estimated && '估算', period.partial && '部分缺测'].filter(Boolean).join(' · ') : '缺测',
+    }
+  })
+}
+
 export function getNodeTrafficDetails(node: AdminNodeItem): NodeTrafficDetail[] {
   const stats = node.traffic_stats
   const totalFallback = normalizeTrafficAmount({
@@ -348,18 +366,10 @@ export function getNodeTrafficDetails(node: AdminNodeItem): NodeTrafficDetail[] 
     download: node.d ?? 0,
   })
 
-  const rows: Array<{ key: NodeTrafficDetail['key']; label: string; source?: TrafficAmountLike | null }> = [
-    { key: 'today', label: '今日', source: stats?.today },
-    { key: 'yesterday', label: '昨日', source: stats?.yesterday },
-    { key: 'month', label: '本月', source: stats?.month },
-    { key: 'total', label: '累计', source: stats?.total ?? totalFallback },
-  ]
-
-  return rows.map((row) => {
-    const amount = normalizeTrafficAmount(row.source)
+  return trafficPeriods.map(([key, label]) => {
+    const amount = normalizeTrafficAmount(stats?.[key] ?? (key === 'total' ? totalFallback : null))
     return {
-      key: row.key,
-      label: row.label,
+      key, label,
       upload: formatTrafficBytes(amount.upload),
       download: formatTrafficBytes(amount.download),
       total: formatTrafficBytes(amount.total),

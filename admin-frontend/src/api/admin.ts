@@ -25,6 +25,8 @@ import type {
   AdminNoticeItem,
   AdminNoticeSavePayload,
   AdminNodeItem,
+  NodeInstallOptions,
+  NodeInstallResult,
   AdminNodeBatchUpdatePayload,
   AdminNodeGfwCheckResult,
   AdminNodePaginationResult,
@@ -570,6 +572,15 @@ export function fetchNodesPaginated(params: {
   return adminClient
     .get<AdminNodePaginationResult>('/server/manage/getNodesPaginated', { params, signal })
     .then((res) => res.data)
+}
+
+export async function fetchNodeInstallCommand(id: number, options?: NodeInstallOptions, signal?: AbortSignal, saveCertificate = false): Promise<NodeInstallResult> {
+  const body = { id, options, ...(saveCertificate ? { save_certificate: true } : {}) }
+  const { data } = await adminClient.post<ApiResponse<NodeInstallResult>>('/server/manage/installCommand', body, { signal })
+  if (data.status === 'fail' || data.error || data.data?.node_id !== id || data.data.agent !== 'mi-node') {
+    throw new Error('安装命令响应异常')
+  }
+  return data.data
 }
 
 export function fetchAllNodes(signal?: AbortSignal): Promise<ApiResponse<AdminNodeItem[]>> {

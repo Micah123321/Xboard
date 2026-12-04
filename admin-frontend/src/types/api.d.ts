@@ -1116,6 +1116,16 @@ export interface AdminNodeTrafficStats {
   total: TrafficAmount
 }
 
+export interface AdminMachineTrafficPeriod extends TrafficAmount {
+  estimated: boolean
+  partial: boolean
+}
+
+export type AdminMachineTrafficStats = Record<keyof AdminNodeTrafficStats, AdminMachineTrafficPeriod | null> & {
+  started_at: number
+  sampled_at: number
+}
+
 export type AdminNodeTrafficLimitAccountingMode = 'proxy' | 'bidirectional'
 
 export interface AdminNodeTrafficLimitSnapshot {
@@ -1155,6 +1165,30 @@ export interface AdminNodeEntryPoint {
   port: number
 }
 
+export type NodeInstallCertMode = '' | 'none' | 'self' | 'http' | 'dns' | 'file' | 'content'
+
+export interface NodeInstallOptions {
+  panel_url?: string
+  cert_mode?: NodeInstallCertMode
+  cert_domain?: string
+  cert_email?: string
+  dns_provider?: string
+  dns_env?: Record<string, string>
+  cert_file?: string
+  key_file?: string
+}
+
+export interface NodeInstallResult {
+  node_id: number
+  agent: 'mi-node'
+  command: string | null
+  needs_configuration: boolean
+  certificate_saved: boolean
+  fields: string[]
+  defaults: { [K in keyof Omit<NodeInstallOptions, 'dns_env'>]-?: NodeInstallOptions[K] | null }
+  has_saved_dns_env: boolean
+}
+
 export interface AdminNodeItem {
   id: number
   name: string
@@ -1191,6 +1225,7 @@ export interface AdminNodeItem {
   traffic_limit_suspended_at?: number | null
   enabled?: boolean
   machine_id?: number | null
+  machine_traffic_id?: number | null
   parent_id?: number | null
   child_rate_enabled?: boolean
   rate?: number | null
@@ -1204,11 +1239,13 @@ export interface AdminNodeItem {
   online: number
   online_conn: number
   is_online: number
+  installation_discovery?: { discovered: boolean; last_seen_at: number | null; version: string | null }
   available_status: number
   last_check_at?: number | null
   last_push_at?: number | null
   metrics?: AdminNodeMetrics | null
   traffic_stats?: AdminNodeTrafficStats | null
+  machine_traffic_stats?: AdminMachineTrafficStats | null
   traffic_limit_snapshot?: AdminNodeTrafficLimitSnapshot | null
   groups?: AdminServerGroupItem[]
   parent?: AdminNodeParentRef | null

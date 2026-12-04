@@ -8,6 +8,7 @@ use App\Http\Requests\Admin\ServerSave;
 use App\Models\Server;
 use App\Models\ServerGroup;
 use App\Models\StatServer;
+use App\Services\MachineTrafficService;
 use App\Services\ServerAutoOnlineService;
 use App\Services\ServerEntryPointService;
 use App\Services\ServerGfwCheckService;
@@ -38,6 +39,7 @@ class ManageController extends Controller
     public function getNodes(Request $request)
     {
         $servers = ServerService::getAllServers()->load('subscriptionLabel');
+        $this->attachMachineTraffic($servers);
         $trafficStats = $this->buildNodeTrafficStats($servers);
         $trafficLimitSnapshots = app(ServerTrafficLimitService::class)->buildSnapshotsForServers($servers);
 
@@ -58,7 +60,7 @@ class ManageController extends Controller
                 ->map(fn ($id) => $groupMap->get($id))
                 ->filter()
                 ->values();
-            $item['parent'] = $parentMap->get($item['parent_id']);
+            $item['parent'] = $parentMap->get($item['parent_id'])?->makeHidden('cert_config');
             $item['traffic_stats'] = $trafficStats[(int) $item['id']] ?? $this->emptyNodeTrafficStats();
             $item['traffic_limit_snapshot'] = $trafficLimitSnapshots[(int) $item['id']] ?? null;
             return $item;
@@ -378,6 +380,7 @@ class ManageController extends Controller
     private function decorateNodePage($servers, bool $gfwDecorated = false, bool $groupsAttached = false)
     {
         $servers->load('subscriptionLabel');
+        $this->attachMachineTraffic($servers);
         $servers->append(self::NODE_RUNTIME_FIELDS);
         $servers = app(\App\Services\ServerBandwidthService::class)->decorateServers($servers);
         $trafficStats = $this->buildNodeTrafficStats($servers);
@@ -391,7 +394,7 @@ class ManageController extends Controller
         }
 
         return $servers->map(function (Server $server) use ($trafficStats, $trafficLimitSnapshots) {
-            $server['parent'] = $server->parent;
+            $server['parent'] = $server->parent?->makeHidden('cert_config');
             $server['traffic_stats'] = $trafficStats[(int) $server['id']] ?? $this->emptyNodeTrafficStats();
             $server['traffic_limit_snapshot'] = $trafficLimitSnapshots[(int) $server['id']] ?? null;
             return $server;
@@ -407,6 +410,22 @@ class ManageController extends Controller
             'last_page' => max(1, (int) ceil($total / $pageSize)),
             'data' => $servers,
         ]);
+    }
+
+    private function attachMachineTraffic($servers): void
+    {
+        $ids = $servers->map(fn ($server) => $server->host_machine_id ?? $server->machine_id)
+            ->filter()->unique()->values()->all();
+        $stats = app(MachineTrafficService::class)->summaries($ids);
+        $installations = app(\App\Services\NodeInstallService::class)->metadataForNodes($servers);
+        foreach ($servers as $server) {
+            $server->makeHidden('cert_config');
+            $server['machine_traffic_id'] = (int) ($server->host_machine_id ?? $server->machine_id) ?: null;
+            $server['machine_traffic_stats'] = $stats[$server['machine_traffic_id']] ?? null;
+            $server['installation_discovery'] = $installations[(int) $server->id] ?? [
+                'discovered' => false, 'last_seen_at' => null, 'version' => null,
+            ];
+        }
     }
 
     private function buildNodeTrafficStats($servers): array
@@ -1006,7 +1025,8 @@ class ManageController extends Controller
             return $this->fail([400202, '服务器不存在']);
         }
 
-        $copiedServer = $server->replicate();
+        // A copied node discovers its own host on first contact.
+        $copiedServer = $server->replicate(['host_machine_id']);
         $copiedServer->show = false;
         $copiedServer->code = null;
         $copiedServer->u = 0;
