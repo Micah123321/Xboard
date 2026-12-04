@@ -6,6 +6,7 @@ use App\Http\Controllers\V1\Server\TrojanTidalabController;
 use App\Http\Controllers\V1\Server\UniProxyController;
 use App\Http\Controllers\V2\Server\ServerController;
 use App\Http\Controllers\V2\Server\MachineController;
+use App\Http\Controllers\V2\Server\HostController;
 use Illuminate\Contracts\Routing\Registrar;
 
 class ServerRoute
@@ -31,6 +32,7 @@ class ServerRoute
         ], function ($route) {
             $route->match(['GET', 'POST'], 'handshake', [ServerController::class, 'handshake']);
             $route->post('report', [ServerController::class, 'report']);
+            $route->post('host/status', [HostController::class, 'status']);
             $route->post('access/report', [\App\Http\Controllers\V2\Server\AccessTrafficController::class, 'report']);
             $route->get('bandwidth/config', [\App\Http\Controllers\V2\Server\BandwidthController::class, 'config']);
             $route->post('bandwidth/upload', [\App\Http\Controllers\V2\Server\BandwidthController::class, 'upload']);

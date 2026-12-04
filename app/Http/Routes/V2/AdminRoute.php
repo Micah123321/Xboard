@@ -144,6 +144,9 @@ class AdminRoute
                 $router->get('/getNodes', [ManageController::class, 'getNodes']);
                 $router->get('/getNodesPaginated', [ManageController::class, 'getNodesPaginated']);
                 $router->get('/getAllNodes', [ManageController::class, 'getAllNodes']);
+                // RequestLog records nested options; installation settings may contain DNS secrets.
+                $router->post('/installCommand', [\App\Http\Controllers\V2\Admin\Server\InstallController::class, 'installCommand'])
+                    ->withoutMiddleware(['log', \App\Http\Middleware\RequestLog::class]);
                 $router->post('/update', [ManageController::class, 'update']);
                 $router->post('/save', [ManageController::class, 'save']);
                 $router->post('/drop', [ManageController::class, 'drop']);
