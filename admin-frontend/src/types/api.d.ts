@@ -1187,6 +1187,7 @@ export interface NodeInstallResult {
   fields: string[]
   defaults: { [K in keyof Omit<NodeInstallOptions, 'dns_env'>]-?: NodeInstallOptions[K] | null }
   has_saved_dns_env: boolean
+  dns_env_source?: 'node' | 'global' | null
 }
 
 export interface AdminNodeItem {
