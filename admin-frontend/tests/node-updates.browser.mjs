@@ -20,6 +20,10 @@ rows[0].discoveries[1].version = 'v1.1.0'
 rows[1].discoveries[1].enrollment_status = { state: 'retrying', stage: 'enroll', code: 'invalid_credentials', updated_at: stamp }
 rows[3].installation.revoked_at = stamp; rows[4].installation.scope.node_ids = [999]; rows[4].scope_mismatch_node_ids = [502]
 const second = row('install-b', [398, 433]); const writes = [], requests = [], errors = [], unexpected = []
+rows[4].installation.online = false
+rows[4].installation.capability = { status: 'unsupported', reason: 'unsupported' }
+rows[3].installation.capability = { status: 'unsupported', reason: 'unsupported' }
+const allRows = [...rows, ...Array.from({ length: 17 }, (_, i) => row('extra-' + i, [600 + i])), second]
 const blockers = [
  { batch_id: 'outside-list', release_version: 'v1.8.1', state: 'paused', manual: false, queued: 2, active: 1, uncertain: 3, reason: 'task_uncertain' },
  { batch_id: 'manual-fixed', release_version: 'v1.7.0', state: 'running', manual: true, queued: 4, active: 2, uncertain: 0, reason: 'batch_running' },
@@ -38,7 +42,15 @@ try {
   if (url.pathname.includes('/api/')) {
    requests.push(url.pathname); const endpoint = url.pathname.split('/server/update')[1]; let data = {}
    if (request.method() === 'GET' && url.pathname === '/api/v2/fixture/system/getSystemStatus') data = {}
-   else if (endpoint === '/overview') { const page = Number(url.searchParams.get('page') || 1); data = { items: page === 1 ? rows : [second], page, page_size: 20, total: 21 } }
+   else if (endpoint === '/overview') {
+    const params = url.searchParams, page = Number(params.get('page')), size = Number(params.get('page_size'))
+    const matches = allRows.filter(({ installation }) => {
+     const enrollment = installation && !installation.revoked_at ? 'registered' : 'unregistered'
+     return (!params.has('enrollment_status') || enrollment === params.get('enrollment_status')) &&
+      (!params.has('capability_status') || installation?.capability.status === params.get('capability_status'))
+    })
+    data = { items: matches.slice((page - 1) * size, page * size), page, page_size: size, total: matches.length }
+   }
    else if (endpoint === '/settings' && request.method() === 'PATCH') {
     const body = request.postDataJSON(); settingsWrites.push(body)
     settings.max_concurrency = body.max_concurrency; settings.enabled = body.enabled; settings.revision++
@@ -51,7 +63,7 @@ try {
    else if (endpoint === '/batches/outside-list/tasks') data = { page: 1, page_size: 20, total: 1, items: [{ id: 'superseded-task', state: 'canceled', installation_id: 'install-a', code: 'release_superseded' }] }
    else if (endpoint === '/release-source') data = { latest: { id: 'release', version: 'v2.0.0' }, url: 'https://fixture.invalid/releases', checked_at: stamp, error: null }
    else if (endpoint === '/releases') data = { items: [], page: 1, page_size: 20, total: 0 }
-   else if (endpoint === '/installations/policies') { const body = request.postDataJSON(); writes.push(body); data = { items: body.installations.map(item => { const target = [...rows, second].find(row => row.installation_id === item.id).installation; target.policy = { enabled: body.enabled, follow_latest: body.enabled, target_release_id: null, revision: item.revision + 1 }; return { id: item.id, policy: target.policy } }), updated_count: body.installations.length, global_enabled: settings.enabled } }
+   else if (endpoint === '/installations/policies') { const body = request.postDataJSON(); writes.push(body); data = { items: body.installations.map(item => { const target = allRows.find(row => row.installation_id === item.id).installation; target.policy = { enabled: body.enabled, follow_latest: body.enabled, target_release_id: null, revision: item.revision + 1 }; return { id: item.id, policy: target.policy } }), updated_count: body.installations.length, global_enabled: settings.enabled } }
    else unexpected.push(request.method() + ' ' + url.pathname)
    await route.fulfill({ json: { data } }); return
   }
@@ -94,7 +106,7 @@ try {
  failSettings = false; scheduler = undefined; await refresh.click(); await status.getByText('服务端未返回调度状态。', { exact: false }).waitFor(); await label('状态未知').waitFor()
  assert.equal(await label('调度就绪').count(), 0)
  scheduler = { state: 'disabled', blockers: [] }; settings.enabled = false; await refresh.click(); await label('调度已关闭').waitFor()
- assert.equal(await table.locator('.el-table__body tbody > tr').count(), 5)
+ assert.equal(await table.locator('.el-table__body tbody > tr').count(), 20)
  const a = table.locator('.el-table__row').filter({ hasText: '测试节点 328' }); assert.match(await a.innerText(), /376/); assert.match(await a.innerText(), /节点上报版本有差异/)
  await a.locator('.el-checkbox').click()
  await page.locator('.el-pagination').first().getByRole('button', { name: 'Go to next page' }).click()
@@ -107,7 +119,45 @@ try {
  await table.locator('.el-table__row').filter({ hasText: '测试节点 500' }).getByRole('button', { name: '接入诊断' }).click(); dialog = page.getByRole('dialog'); await dialog.getByText('节点 #503：自动接入失败', { exact: false }).waitFor(); await dialog.getByText('现有节点认证失败', { exact: false }).waitFor(); assert.equal(await dialog.getByRole('button', { name: '安装最新版', exact: true }).count(), 0); await page.waitForTimeout(400); await page.screenshot({ path: resolve(output, 'diagnostic.png'), fullPage: true }); await dialog.getByRole('button', { name: 'Close this dialog' }).click()
  const revoked = table.locator('.el-table__row').filter({ hasText: '测试节点 501' }); assert.equal(await revoked.getByRole('button', { name: '安装最新版' }).isDisabled(), true)
  const mismatch = table.locator('.el-table__row').filter({ hasText: '测试节点 502' }); assert.match(await mismatch.innerText(), /节点 999/); assert.match(await mismatch.innerText(), /#502/)
+ const filters = page.getByRole('form', { name: '节点与更新筛选' })
+ const submit = filters.getByRole('button', { name: '查询', exact: true })
+ const choose = async (name, label) => {
+  await filters.locator('.el-select__wrapper').filter({ has: page.getByRole('combobox', { name, exact: true }) }).click()
+  await page.getByRole('option', { name: label, exact: true }).click()
+ }
+ const query = async (button, number, params = {}) => {
+  const [response] = await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname.endsWith('/server/update/overview')), button.click()])
+  assert.deepEqual(Object.fromEntries(new URL(response.url()).searchParams), { page: String(number), page_size: '20', ...params })
+ }
+ const tableIds = () => table.locator('.el-table__row [aria-label^="选择安装 "]').evaluateAll(labels => labels.map(label => label.getAttribute('aria-label').slice('选择安装 '.length)))
+ const next = page.locator('.el-pagination').first().getByRole('button', { name: 'Go to next page' })
+ const registered = { enrollment_status: 'registered' }, unregistered = { enrollment_status: 'unregistered' }
+ await choose('接入状态', '成功接入'); await query(submit, 1, registered)
+ await page.getByText('已选 0 个安装（支持跨页）', { exact: true }).waitFor()
+ await revoked.waitFor({ state: 'hidden' }); assert.ok((await tableIds()).includes('managed-only')); await mismatch.waitFor()
+ await query(next, 2, registered); await table.getByText('测试节点 398', { exact: true }).waitFor()
+ assert.deepEqual(await tableIds(), ['install-b']); await table.locator('.el-table__row').filter({ hasText: '测试节点 398' }).locator('.el-checkbox').click()
+ await choose('接入状态', '未成功接入'); await query(refresh, 2, registered)
+ await query(submit, 1, unregistered); await revoked.waitFor()
+ assert.deepEqual(await tableIds(), ['discovery-only', 'revoked']); await page.getByText('已选 0 个安装（支持跨页）', { exact: true }).waitFor()
+ await choose('能力状态', '不支持'); await choose('接入状态', '成功接入')
+ await query(submit, 1, { capability_status: 'unsupported', ...registered }); await mismatch.waitFor()
+ assert.deepEqual(await tableIds(), ['mismatch']); await mismatch.getByText('执行器离线或未报告', { exact: true }).waitFor()
+ const captureFilters = async name => {
+  await filters.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }))
+  assert.ok(await filters.evaluate(el => Array.from(el.children).every(child => { const r = child.getBoundingClientRect(); return r.width > 0 && r.left >= 0 && r.right <= innerWidth })))
+  await page.screenshot({ path: resolve(output, name), animations: 'disabled' })
+ }
+ await captureFilters('enrollment-desktop.png')
+ await choose('接入状态', '全部接入状态'); await query(submit, 1, { capability_status: 'unsupported' }); await revoked.waitFor()
+ assert.deepEqual(await tableIds(), ['revoked', 'mismatch'])
+ await page.setViewportSize({ width: 390, height: 844 })
+ await query(filters.getByRole('button', { name: '清除筛选' }), 1); await a.waitFor()
+ assert.equal((await tableIds()).length, 20); await filters.getByText('全部接入状态', { exact: true }).waitFor()
+ await captureFilters('enrollment-mobile.png')
+ await choose('接入状态', '未成功接入'); await query(submit, 1, unregistered); await a.waitFor({ state: 'hidden' }); assert.deepEqual(await tableIds(), ['discovery-only', 'revoked'])
+ await query(filters.getByRole('button', { name: '清除筛选' }), 1); await a.waitFor()
  await page.setViewportSize({ width: 390, height: 844 }); await dialog.waitFor({ state: 'hidden' }); await table.scrollIntoViewIfNeeded(); await page.waitForTimeout(400); await page.screenshot({ path: resolve(output, 'mobile.png'), fullPage: true }); assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)); assert.ok(await table.locator('.el-scrollbar__wrap').first().evaluate(el => el.scrollWidth > el.clientWidth))
  assert.deepEqual(errors, []); assert.deepEqual(unexpected, []); assert.ok(requests.every(url => !url.endsWith('/installations') && !url.endsWith('/discoveries')))
- const report = { passed: true, pageUrl, viewports: ['1600x1200', '390x844'], writes, settingsWrites, expectedConsole, errors, unexpected, screenshots: ['scheduler-desktop.png', 'scheduler-mobile.png', 'scheduler-details.png', 'scheduler-ready.png', 'desktop.png', 'diagnostic.png', 'mobile.png'].map(name => resolve(output, name)) }; await writeFile(resolve(output, 'report.json'), JSON.stringify(report, null, 2)); console.log(JSON.stringify(report))
+ const report = { passed: true, pageUrl, viewports: ['1600x1200', '390x844'], writes, settingsWrites, expectedConsole, errors, unexpected, screenshots: ['enrollment-desktop.png', 'enrollment-mobile.png', 'scheduler-desktop.png', 'scheduler-mobile.png', 'scheduler-details.png', 'scheduler-ready.png', 'desktop.png', 'diagnostic.png', 'mobile.png'].map(name => resolve(output, name)) }; await writeFile(resolve(output, 'report.json'), JSON.stringify(report, null, 2)); console.log(JSON.stringify(report))
 } finally { await browser.close(); server.close() }

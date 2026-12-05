@@ -4,7 +4,7 @@ export interface EnrollmentStatus { state: 'starting' | 'retrying' | 'registered
 export interface Discovery { enrollment_status?: EnrollmentStatus | null; auto_enroll_supported?: boolean; node_id: number; node_name: string; machine_id: number | null; installation_id: string; version: string; os: string; arch: string; last_seen_at: string }
 export interface DiscoveryFilters { node_id?: number; machine_id?: number; page_size?: number }
 export interface OverviewRow { installation_id: string; installation: Installation | null; discoveries: Discovery[]; nodes: { id: number; name: string; machine_id: number | null }[]; scope_mismatch_node_ids: number[]; last_seen_at: string | null }
-export interface OverviewFilters { node_id?: number; machine_id?: number; capability_status?: string }
+export interface OverviewFilters { node_id?: number; machine_id?: number; capability_status?: string; enrollment_status?: 'registered' | 'unregistered' }
 export interface SchedulerBlocker {
  batch_id: string; release_version: string; state: 'running' | 'paused' | 'canceling'; manual: boolean;
  queued: number; active: number; uncertain: number; reason: 'batch_running' | 'batch_paused' | 'batch_canceling' | 'task_uncertain'

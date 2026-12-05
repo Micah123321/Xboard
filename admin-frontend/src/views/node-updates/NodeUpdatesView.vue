@@ -24,7 +24,8 @@ const batches = ref(emptyPage<Batch>())
 const tasks = ref(emptyPage<Task>())
 const events = ref(emptyPage<UpdateEvent>())
 const pages = reactive({ releases: 1, overview: 1, batches: 1, tasks: 1, events: 1 })
-const filters = reactive({ kind: 'machine_id', id: '', capability_status: '' })
+const defaultFilters = { kind: 'machine_id', id: '', capability_status: '', enrollment_status: '' as '' | NonNullable<OverviewFilters['enrollment_status']> }
+const filters = reactive({ ...defaultFilters })
 const appliedFilters = ref<OverviewFilters>({})
 const taskState = ref<TaskState | ''>('')
 const selected = ref<string[]>([])
@@ -229,10 +230,15 @@ function applyFilters() {
  try {
   const ids = filters.id.trim() ? positiveIds(filters.id) : []
   if (ids.length > 1) throw new Error('筛选只接受一个 ID')
-  appliedFilters.value = { ...(ids.length ? { [filters.kind]: ids[0] } : {}), ...(filters.capability_status ? { capability_status: filters.capability_status } : {}) }
-  pages.overview = 1; void refresh()
+  appliedFilters.value = {
+   ...(ids.length ? { [filters.kind]: ids[0] } : {}),
+   ...(filters.capability_status ? { capability_status: filters.capability_status } : {}),
+   ...(filters.enrollment_status ? { enrollment_status: filters.enrollment_status } : {}),
+  }
+  clearSelection(); pages.overview = 1; void refresh()
  } catch (failure) { report(failure) }
 }
+function resetFilters() { Object.assign(filters, defaultFilters); applyFilters() }
 function toggleSelection(item: Installation, checked: unknown) {
  if (busy.value || (checked === true && !policySelectable(item))) return
  if (checked === true && !selected.value.includes(item.id) && selected.value.length >= 1000) { ElMessage.error('一次最多选择 1000 个安装'); return }
@@ -377,7 +383,15 @@ onBeforeUnmount(() => { disposed = true; stopRefresh(); ticket.value = undefined
   </el-card>
   <el-tabs :model-value="tab" @update:model-value="changeTab">
    <el-tab-pane label="节点与更新" name="installations">
-    <div class="toolbar"><el-select v-model="filters.kind" aria-label="筛选范围"><el-option label="机器 ID" value="machine_id" /><el-option label="节点 ID" value="node_id" /></el-select><el-input v-model="filters.id" placeholder="可选 ID" /><el-select v-model="filters.capability_status" placeholder="能力状态" clearable><el-option label="支持" value="supported" /><el-option label="不支持" value="unsupported" /></el-select><el-button @click="applyFilters">查询</el-button></div>
+    <form class="overview-filters" aria-label="节点与更新筛选" @submit.prevent="applyFilters">
+     <el-select v-model="filters.kind" aria-label="筛选范围"><el-option label="机器 ID" value="machine_id" /><el-option label="节点 ID" value="node_id" /></el-select>
+     <el-input v-model="filters.id" aria-label="筛选 ID" placeholder="可选 ID" />
+     <el-select v-model="filters.capability_status" aria-label="能力状态" placeholder="能力状态" clearable><el-option label="支持" value="supported" /><el-option label="不支持" value="unsupported" /></el-select>
+     <el-select v-model="filters.enrollment_status" aria-label="接入状态" :empty-values="[null, undefined]">
+      <el-option label="全部接入状态" value="" /><el-option label="成功接入" value="registered" /><el-option label="未成功接入" value="unregistered" />
+     </el-select>
+     <el-button type="primary" native-type="submit" :disabled="busy">查询</el-button><el-button :disabled="busy" @click="resetFilters">清除筛选</el-button>
+    </form>
      <div class="overview-heading"><div><h3>节点与安装</h3><p>每个安装一行，汇总全部绑定节点；自动发现与受管接入状态同步展示。</p></div><div class="bulk-actions"><span>已选 {{ selected.length }} 个安装（支持跨页）</span><el-button type="primary" :disabled="busy || !canBulkEnable" @click="setSelectedAutoUpdate(true)">一键开启自动更新</el-button><el-button :disabled="busy || !selected.length" @click="setSelectedAutoUpdate(false)">一键关闭自动更新</el-button><el-button :disabled="busy || !selected.length" @click="clearSelection">清空选择</el-button></div></div>
      <el-alert v-if="overviewError" :title="overviewError" type="warning" :closable="false" show-icon />
      <el-alert v-if="bulkMessage" :title="bulkMessage" type="success" :closable="false" />
@@ -469,6 +483,13 @@ onBeforeUnmount(() => { disposed = true; stopRefresh(); ticket.value = undefined
 .blockers li:last-child { padding-bottom: 0; }
 .blocker-info { display: grid; gap: 4px; flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
 .blocker-counts { font-variant-numeric: tabular-nums; }
+.overview-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.overview-filters .el-input, .overview-filters .el-select { width: 150px; min-width: 0; }
+.overview-filters .el-button { margin-left: 0; }
+@media (max-width: 640px) {
+ .overview-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+ .overview-filters .el-input, .overview-filters .el-select { width: 100%; }
+}
 .overview-heading { display: grid; gap: 8px; margin: 20px 0 16px; }
 .overview-table small { display: block; line-height: 1.6; color: var(--el-text-color-secondary); }
 .binding-node + .binding-node { margin-top: 8px; }

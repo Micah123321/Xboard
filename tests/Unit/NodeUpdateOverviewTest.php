@@ -299,13 +299,77 @@ class NodeUpdateOverviewTest extends TestCase
         foreach ($queries as $query) self::assertMatchesRegularExpression('/^select\b/i', $query['query']);
     }
 
+    public function testEnrollmentFilterUsesCurrentRegistrationIndependentOfAgentHealth(): void
+    {
+        $first = $this->node(10, 7);
+        $second = $this->node(20, 7);
+        $third = $this->node(30, 8);
+        $fourth = $this->node(40, 8);
+        $this->installation($this->id(1), ['kind'=>'legacy','node_ids'=>[10]], ['last_seen_at'=>'2026-10-30 12:00:00']);
+        $this->installation($this->id(2), ['kind'=>'legacy','node_ids'=>[20]],
+            ['capability'=>['status'=>'unsupported','reason'=>'unsupported_init']]);
+        $this->installation($this->id(3), ['kind'=>'legacy','node_ids'=>[30]], ['revoked_at'=>'2026-10-30 12:00:00']);
+        $this->discover($first, $this->id(1));
+        $this->discover($this->node(11, 7), $this->id(1));
+        $this->discover($second, $this->id(2));
+        $this->discover($third, $this->id(3));
+        $this->discover($fourth, $this->id(4), ['enrollment_status'=>[
+            'state'=>'registered','stage'=>'poll','code'=>null,'updated_at'=>'2026-10-31T12:00:00Z']]);
+        // Stale agent-reported success is not a substitute for an active server registration.
+        $success = $this->service->listing(['enrollment_status'=>'registered']);
+        self::assertSame([$this->id(1),$this->id(2)], array_column($success['items'], 'installation_id'));
+        self::assertFalse($success['items'][0]['installation']['online']);
+        self::assertSame([11], $success['items'][0]['scope_mismatch_node_ids']);
+        $pending = $this->service->listing(['enrollment_status'=>'unregistered']);
+        self::assertSame([$this->id(3),$this->id(4)], array_column($pending['items'], 'installation_id'));
+        self::assertSame(4, $this->service->listing([])['total']);
+        self::assertSame(1, $this->service->listing(['enrollment_status'=>'registered','capability_status'=>'unsupported','machine_id'=>7])['total']);
+        self::assertSame(0, $this->service->listing(['enrollment_status'=>'unregistered','node_id'=>11])['total']);
+        self::assertSame(1, $this->service->listing(['enrollment_status'=>'unregistered','capability_status'=>'supported','machine_id'=>8])['total']);
+    }
+
+    public function testEnrollmentFilterKeepsDiscoveryAndLiveBindingBoundary(): void
+    {
+        $reported = $this->node(10);
+        $this->discover($reported, $this->id(1));
+        $this->installation($this->id(1), ['kind'=>'legacy','node_ids'=>[9999]]);
+        $this->node(20);
+        $this->installation($this->id(2), ['kind'=>'legacy','node_ids'=>[20]]);
+        self::assertSame(0, $this->service->listing(['enrollment_status'=>'registered'])['total']);
+        $pending = $this->service->listing(['enrollment_status'=>'unregistered']);
+        self::assertSame(1, $pending['total']);
+        self::assertSame($this->id(1), $pending['items'][0]['installation_id']);
+        self::assertNull($pending['items'][0]['installation']);
+    }
+
+    public function testEnrollmentFilterAppliesBeforePaginationWithoutWrites(): void
+    {
+        for ($number = 1; $number <= 45; $number++) {
+            $node = $this->node($number);
+            $this->discover($node, $this->id($number));
+            if ($number % 2 === 1) $this->installation($this->id($number), ['kind'=>'legacy','node_ids'=>[$number]]);
+        }
+        DB::enableQueryLog();
+        $success = $this->service->listing(['enrollment_status'=>'registered','page'=>2]);
+        $pending = $this->service->listing(['enrollment_status'=>'unregistered','page'=>2]);
+        $queries = DB::getQueryLog();
+        DB::disableQueryLog();
+        self::assertSame(23, $success['total']);
+        self::assertSame([$this->id(41),$this->id(43),$this->id(45)], array_column($success['items'],'installation_id'));
+        self::assertSame(22, $pending['total']);
+        self::assertSame([$this->id(42),$this->id(44)], array_column($pending['items'],'installation_id'));
+        foreach ($queries as $query) self::assertMatchesRegularExpression('/^select\b/i', $query['query']);
+    }
+
     public function testStrictValidationRejectsUnknownFieldsAndMalformedIntegerFilters(): void
     {
         foreach ([['unknown' => 1], ['page' => '1.2'], ['page' => 0], ['page' => 1000001],
             ['page_size' => 101], ['page_size' => true], ['page_size' => '1e2'], ['node_id' => []],
             ['node_id' => null], ['node_id' => 1.0], ['machine_id' => '0'], ['machine_id' => '-1'],
             ['machine_id' => '9007199254740992'], ['capability_status' => 'online'],
-            ['capability_status' => null], ['capability_status' => ['supported']]] as $input) {
+            ['capability_status' => null], ['capability_status' => ['supported']],
+            ['enrollment_status' => 'success'], ['enrollment_status' => ''], ['enrollment_status' => null],
+            ['enrollment_status' => true], ['enrollment_status' => ['registered']]] as $input) {
             try {
                 $this->service->listing($input);
                 self::fail('Expected validation failure for '.json_encode($input));
@@ -335,6 +399,10 @@ class NodeUpdateOverviewTest extends TestCase
         $response = $controller->handle($request);
         self::assertSame(200, $response->getStatusCode());
         self::assertSame(1, $response->getData(true)['data']['total']);
+        foreach (['registered'=>0, 'unregistered'=>1] as $status => $total) {
+            $filtered = Request::create('http://localhost/api/v2/admin/server/update/overview?enrollment_status='.$status, 'GET');
+            self::assertSame($total, $controller->handle($filtered)->getData(true)['data']['total']);
+        }
         $bad = Request::create('http://localhost/api/v2/admin/server/update/overview?unknown=1', 'GET');
         self::assertSame(422, $controller->handle($bad)->getStatusCode());
         $admin->is_admin = false;

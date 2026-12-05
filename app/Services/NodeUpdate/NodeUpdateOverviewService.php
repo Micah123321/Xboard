@@ -13,7 +13,7 @@ class NodeUpdateOverviewService
 
     public function listing(array $input): array
     {
-        Protocol::fields($input, [], ['page', 'page_size', 'node_id', 'machine_id', 'capability_status']);
+        Protocol::fields($input, [], ['page', 'page_size', 'node_id', 'machine_id', 'capability_status', 'enrollment_status']);
         $page = $this->queryInt($input['page'] ?? 1, 1000000);
         $pageSize = $this->queryInt($input['page_size'] ?? 20, 100);
         foreach (['node_id', 'machine_id'] as $field) {
@@ -22,8 +22,11 @@ class NodeUpdateOverviewService
         if (array_key_exists('capability_status', $input)
             && !in_array($input['capability_status'], ['supported', 'unsupported'], true)) Protocol::fail();
 
+        if (array_key_exists('enrollment_status', $input)
+            && !in_array($input['enrollment_status'], ['registered', 'unregistered'], true)) Protocol::fail();
+
         // Read only identity/scope metadata globally; build the existing managed DTO on this page only.
-        $installations = $this->service->q('installations')->get(['id', 'scope', 'capability', 'last_seen_at']);
+        $installations = $this->service->q('installations')->get(['id', 'scope', 'capability', 'last_seen_at', 'revoked_at']);
         $legacyIds = []; $machineIds = [];
         foreach ($installations as $installation) {
             $scope = $installation->scope;
@@ -83,6 +86,10 @@ class NodeUpdateOverviewService
         unset($row);
         $rows = array_values(array_filter($rows, function ($row) use ($input, $records) {
             $installation = $records[$row['installation_id']] ?? null;
+            if (isset($input['enrollment_status'])) {
+                $registered = $installation !== null && $installation->revoked_at === null;
+                if ($registered !== ($input['enrollment_status'] === 'registered')) return false;
+            }
             if (isset($input['capability_status'])
                 && (!$installation || ($installation->capability['status'] ?? null) !== $input['capability_status'])) return false;
             if (isset($input['node_id']) && !in_array($input['node_id'], array_column($row['nodes'], 'id'), true)) return false;
