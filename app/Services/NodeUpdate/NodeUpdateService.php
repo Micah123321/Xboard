@@ -21,18 +21,16 @@ class NodeUpdateService
         return $this->q($table)->create($values);
     }
 
-    public function atomic(callable $action)
+    public function atomic(callable $action, ?string $installationId = null)
     {
-        $result=DB::transaction(function () use ($action) {
+        $result=DB::transaction(function () use ($action, $installationId) {
             // A real write takes SQLite's writer lock too; row locks serialize MySQL/PG.
             DB::table('v2_node_update_settings')->where('id',1)->update(['id'=>1]);
             $settings=$this->q('settings')->lockForUpdate()->find(1);
             if (!$settings) Protocol::fail('unavailable',503);
-            // All writers take the same lock order, including maintenance and admin writes.
-            $this->q('batches')->orderBy('id')->lockForUpdate()->get(['id']);
-            $this->q('installations')->orderBy('id')->lockForUpdate()->get(['id']);
-            $this->q('tasks')->whereNotIn('state',Protocol::TERMINAL)->orderBy('id')->lockForUpdate()->get(['id']);
-            $this->sweep($settings);
+            // The settings row already serializes all update writers and capacity checks.
+            // Do not lock historical batches or unrelated installations on every heartbeat.
+            $this->sweep($settings, $installationId);
             try {
                 return DB::transaction(fn()=>$action($settings));
             } catch (NodeUpdateException $e) {
@@ -218,7 +216,11 @@ class NodeUpdateService
             $i=$this->authenticate($token,$d['installation_id']);
             $i->forceFill(['versions'=>$d['versions'],'installed_sha256'=>$d['installed_sha256'],'runtime'=>$d['runtime'],
                 'capability'=>$d['capability'],'reported_active_attempt'=>$d['active_attempt'],'last_seen_at'=>now('UTC')])->save();
-            $this->enqueueLatest($s);
+            if ($s->enabled && $i->policy_enabled && $i->follow_latest && !$i->active_task_id && $d['active_attempt'] === null
+                && !$this->q('batches')->whereIn('state', ['running','paused','canceling'])->exists()) {
+                $latest = $this->latestRelease($i->runtime['arch']);
+                if ($latest && $this->eligibility($i, $latest, $s, true) === null && !$this->blocksAutomaticRetry($i, $latest)) $this->enqueueLatest($s);
+            }
             $i->refresh();
             $candidate=null;
             if (!$i->active_task_id && $d['active_attempt']===null) {
@@ -233,7 +235,7 @@ class NodeUpdateService
                 }
             }
             return ['server_time'=>Protocol::time(now('UTC')),'poll_after_seconds'=>60,'global_enabled'=>$s->enabled,'policy'=>$this->policy($i),'candidate'=>$candidate];
-        });
+        }, $d['installation_id']);
     }
 
     public function eligibility(Record $i, Record $r, Record $s, bool $manual = false): ?string
@@ -303,7 +305,7 @@ class NodeUpdateService
             $t->forceFill(['state'=>'claimed','last_phase'=>'claimed'])->save();
             $this->audit($t,['state'=>'claimed'],'server');
             return $response;
-        });
+        }, $d['installation_id']);
     }
 
     private function attempt(Record $t, array $d): Record
@@ -325,7 +327,7 @@ class NodeUpdateService
             if ($t->state==='uncertain' || !$a->lease_expires_at || $a->lease_expires_at->lte(now('UTC'))) Protocol::fail('lease_expired',409);
             $a->forceFill(['lease_expires_at'=>now('UTC')->addSeconds(120)])->save();
             return ['lease_expires_at'=>Protocol::time($a->lease_expires_at),'allow_start'=>$this->gate($s,$b,$i,$t)===null];
-        });
+        }, $d['installation_id']);
     }
 
     public function event(string $token, string $taskId, array $d): array
@@ -378,7 +380,7 @@ class NodeUpdateService
                 'response'=>$response,'source'=>'agent','received_at'=>now('UTC')]);
             $this->aggregate($b);
             return $response;
-        });
+        }, $d['installation_id']);
     }
 
     private function finish(Record $t, string $state, ?string $code, ?string $message = null, bool $audit = true): void
@@ -403,26 +405,54 @@ class NodeUpdateService
         elseif ($b->state==='running' && ($counts['uncertain']>0 || $failures-$b->failure_baseline >= $b->fail_pause_after)) $this->pause($b);
     }
 
-    private function sweep(Record $s): void
+    private function sweep(Record $s, ?string $installationId = null): void
     {
-        foreach ($this->q('installations')->whereNull('revoked_at')->get() as $i) {
+        $installations = $this->q('installations')->whereNull('revoked_at');
+        if ($installationId !== null) $installations->whereKey($installationId);
+        foreach ($installations->get() as $i) {
             if (!$this->validInstallation($i)) $i->forceFill(['revoked_at'=>now('UTC'),'policy_enabled'=>false,'policy_revision'=>$i->policy_revision+1])->save();
         }
-        foreach ($this->q('tasks')->whereNotIn('state',Protocol::TERMINAL)->orderBy('batch_id')->orderBy('installation_id')->get() as $candidate) {
-            [$b,$i,$t]=$this->context($candidate);
+
+        $query = $this->q('tasks')->whereNotIn('state', Protocol::TERMINAL);
+        if ($installationId !== null) {
+            // Expiry elsewhere must still pause its batch before granting any new claim.
+            $query->where(function ($query) use ($installationId) {
+                $query->where('installation_id', $installationId)->orWhere(function ($expired) {
+                    $expired->whereNotIn('state', ['queued','uncertain'])->whereIn('id',
+                        $this->q('attempts')->where('lease_expires_at', '<=', now('UTC'))->select('task_id'));
+                });
+            });
+        }
+        $tasks = (clone $query)->orderBy('batch_id')->orderBy('installation_id')->get([
+            'id','batch_id','installation_id','state','last_phase','policy_revision','cancel_requested','code',
+        ]);
+        if ($tasks->isEmpty()) return;
+        // Subqueries avoid one bound UUID per task and the database parameter limit.
+        $batchQuery = $this->q('batches')->whereIn('id', (clone $query)->select('batch_id'));
+        $batches = (clone $batchQuery)->get()->keyBy('id');
+        $installations = $this->q('installations')->whereIn('id', (clone $query)->select('installation_id'))->get()->keyBy('id');
+        $releases = $this->q('releases')->whereIn('id', $batchQuery->select('release_id'))->get(['id','revoked_at'])->keyBy('id');
+        $attempts = $this->q('attempts')->whereIn('task_id', (clone $query)->whereNotIn('state', ['queued','uncertain'])->select('id'))
+            ->get(['task_id','lease_expires_at'])->keyBy('task_id');
+        $changedBatches = [];
+        foreach ($tasks as $t) {
+            $b = $batches->get($t->batch_id);
+            $i = $installations->get($t->installation_id);
             if ($t->state==='queued') {
-                $release=$this->find('releases',$b->release_id);
+                $release = $releases->get($b->release_id);
                 $code=$b->cancel_requested?'batch_canceled':($release->revoked_at?'release_revoked':(($i->revoked_at || (!$b->manual && (!$s->enabled || !$i->policy_enabled || $i->target_release_id!==$b->release_id || $i->policy_revision!==$t->policy_revision)))?'policy_disabled':null));
-                if ($code) $this->finish($t,'canceled',$code);
+                if ($code) { $this->finish($t,'canceled',$code); $changedBatches[$b->id] = true; }
             } elseif ($t->state!=='uncertain') {
-                $a=$this->q('attempts')->where('task_id',$t->id)->first();
+                $a = $attempts->get($t->id);
                 if ($a && $a->lease_expires_at && $a->lease_expires_at->lte(now('UTC'))) {
                     $t->forceFill(['last_phase'=>$t->state,'state'=>'uncertain'])->save();
                     $this->audit($t,['state'=>'uncertain','last_phase'=>$t->last_phase,'code'=>'lease_expired'],'server');
+                    $changedBatches[$b->id] = true;
                 }
             }
-            $this->aggregate($b);
         }
+        // Ordinary polls and heartbeats do not need to recount the entire batch.
+        foreach (array_keys($changedBatches) as $id) $this->aggregate($batches->get($id));
     }
 
     private function pause(Record $b): void
@@ -493,6 +523,13 @@ class NodeUpdateService
         return $batch;
     }
 
+    private function blocksAutomaticRetry(Record $installation, Record $release): bool
+    {
+        return $this->q('tasks')->where('installation_id', $installation->id)
+            ->whereIn('batch_id', $this->q('batches')->where('release_id', $release->id)->select('id'))
+            ->where(function ($q) { $q->whereNotIn('state', ['canceled','succeeded','skipped'])->orWhere(function ($q) { $q->where('state', 'canceled')->where('code', '!=', 'policy_disabled'); }); })->exists();
+    }
+
     private function enqueueLatest(Record $settings): void
     {
         if (!$settings->enabled || $this->q('batches')->whereIn('state', ['running','paused','canceling'])->exists()) return;
@@ -503,10 +540,7 @@ class NodeUpdateService
             $release = $this->latestRelease($installation->runtime['arch'] ?? null);
             if (!$release || $this->eligibility($installation, $release, $settings, true) !== null) continue;
             // A failed/canceled rollout requires an explicit retry; polling must not restart it forever.
-            $prior = $this->q('tasks')->where('installation_id', $installation->id)
-                ->whereIn('batch_id', $this->q('batches')->where('release_id', $release->id)->select('id'))
-                ->where(function ($q) { $q->whereNotIn('state', ['canceled','succeeded','skipped'])->orWhere(function ($q) { $q->where('state', 'canceled')->where('code', '!=', 'policy_disabled'); }); })->exists();
-            if ($prior) continue;
+            if ($this->blocksAutomaticRetry($installation, $release)) continue;
             if ($installation->target_release_id !== $release->id) {
                 $installation->forceFill(['target_release_id' => $release->id, 'policy_revision' => $installation->policy_revision + 1])->save();
             }
@@ -550,7 +584,15 @@ class NodeUpdateService
             'last_seen_at'=>Protocol::time($r->last_seen_at),'online'=>$r->last_seen_at!==null && $r->last_seen_at->gte(now('UTC')->subSeconds(180)),
             'policy'=>$this->policy($r),'active_task_id'=>$r->active_task_id,'revoked_at'=>Protocol::time($r->revoked_at),'update'=>$this->updateStatus($r)];
         if ($type==='batches') {
-            $counts = $this->counts($r->id);
+            // Read state and counters in one statement, even under READ COMMITTED.
+            $summary = DB::table('v2_node_update_tasks')->where('batch_id', $r->id)->select('batch_id')->groupBy('batch_id');
+            foreach (Protocol::STATES as $state) $summary->selectRaw('SUM(CASE WHEN state = ? THEN 1 ELSE 0 END) AS count_'.$state, [$state]);
+            $snapshot = $this->q('batches')->leftJoinSub($summary, 'task_counts', function ($join) {
+                $join->on('v2_node_update_batches.id', '=', 'task_counts.batch_id');
+            })->where('v2_node_update_batches.id', $r->id)->first();
+            if (!$snapshot) Protocol::fail('not_found',404);
+            $r = $snapshot; $counts = [];
+            foreach (Protocol::STATES as $state) $counts[$state] = (int) $snapshot->getAttribute('count_'.$state);
             $ids = $this->q('tasks')->where('batch_id', $r->id)->orderBy('created_at')->orderBy('id')->limit(3)->pluck('installation_id');
             $targets = $this->q('installations')->whereIn('id', $ids)->orderBy('id')->get()
                 ->map(fn ($installation) => $this->installationSummary($installation))->all();
@@ -572,7 +614,12 @@ class NodeUpdateService
     public function admin(int $admin, string $method, string $path, array $d, ?string $key = null): array
     {
         $write=$method!=='GET' && $path!=='batches/preview';
-        if ($write) Protocol::uuid($key);
+        if (!$write) {
+            // Viewing progress must never wait for the rollout writer lock or run maintenance.
+            $settings = $this->q('settings')->find(1) ?? Protocol::fail('unavailable',503);
+            return $this->adminAction($admin,$method,$path,$d,$settings);
+        }
+        Protocol::uuid($key);
         if ($method === 'POST' && $path === 'releases/sync') {
             Protocol::fields($d, []);
             $prior = $this->q('requests')->where('admin_id', $admin)->where('key', $key)->first();
@@ -644,7 +691,7 @@ class NodeUpdateService
                 $field=array_key_first($d); $value=$this->queryInt($d[$field],1,9007199254740991); $ids=[];
                 foreach ($this->q('installations')->whereNull('revoked_at')->get() as $i) {
                     $match=$field==='machine_id' ? ($i->scope['kind']==='machine' && $i->scope['machine_id']===$value) || ($i->scope['kind']==='legacy' && Server::whereIn('id',$i->scope['node_ids'])->where('machine_id',$value)->exists()) : in_array($value,$this->nodes($i->scope));
-                    if ($match) $ids[]=$i->id;
+                    if ($match && $this->validInstallation($i)) $ids[]=$i->id;
                 }
                 return ['status'=>$ids?'registered':'bootstrap_required','installation_ids'=>$ids,'reason'=>$ids?null:'not_enrolled'];
             }

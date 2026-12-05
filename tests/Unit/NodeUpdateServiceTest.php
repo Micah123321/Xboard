@@ -59,7 +59,7 @@ class NodeUpdateServiceTest extends TestCase
         (require __DIR__.'/../../database/migrations/2026_08_29_000001_create_node_update_tables.php')->up();
         (require __DIR__.'/../../database/migrations/2026_10_12_000001_add_node_update_latest_policies.php')->up();
         Cache::swap(new CacheRepository(new ArrayStore()));
-        Http::swap(new Factory());
+        $this->resetHttp();
         DB::table('v2_settings')->insert(['name'=>'server_token','value'=>'legacy-fixture-credential']);
         for ($n=1;$n<=6;$n++) {
             DB::table('v2_server_machine')->insert(['id'=>$n,'token'=>'machine-'.$n,'is_active'=>true]);
@@ -73,6 +73,20 @@ class NodeUpdateServiceTest extends TestCase
         Carbon::setTestNow(); $this->db->getDatabaseManager()->disconnect();
         Facade::clearResolvedInstances(); Facade::setFacadeApplication(null); Model::clearBootedModels();
         Container::setInstance(null); parent::tearDown();
+    }
+
+    private function resetHttp(): void
+    {
+        // Fakes must not initialize a real network transport, even without cURL installed.
+        Http::swap(new class extends Factory {
+            protected function newPendingRequest()
+            {
+                return parent::newPendingRequest()->setHandler(static function () {
+                    throw new \LogicException('Unexpected HTTP request in node update tests');
+                });
+            }
+        });
+        Http::preventStrayRequests();
     }
 
     private function admin(string $path,array $d=[],string $method='POST',?string $key=null): array
@@ -172,6 +186,163 @@ class NodeUpdateServiceTest extends TestCase
         $this->send($i,$task,$a,1,'downloading');
         $this->send($i,$task,$a,2,'verifying_artifacts');
         $this->send($i,$task,$a,3,'installing');
+    }
+
+    private function growQueuedBatch(string $batchId, int $count): void
+    {
+        $task = $this->service->q('tasks')->where('batch_id', $batchId)->first()->getAttributes();
+        $installation = $this->service->find('installations', $task['installation_id'])->getAttributes();
+        $installation['active_task_id'] = null;
+        $task['state'] = 'queued'; $task['last_phase'] = null;
+        for ($n = 0; $n < $count; $n++) {
+            $installation['id'] = (string) Str::uuid();
+            $installation['token_hash'] = hash('sha256', $installation['id']);
+            DB::table('v2_node_update_installations')->insert($installation);
+            $task['id'] = (string) Str::uuid(); $task['installation_id'] = $installation['id'];
+            DB::table('v2_node_update_tasks')->insert($task);
+        }
+    }
+
+    private function queriesDuring(callable $action): array
+    {
+        $connection = $this->db->getConnection();
+        $connection->flushQueryLog(); $connection->enableQueryLog();
+        try {
+            $action();
+            return $connection->getQueryLog();
+        } finally {
+            $connection->disableQueryLog(); $connection->flushQueryLog();
+        }
+    }
+
+    public function testCoverageExcludesInvalidLegacyScopeWithoutWritingRevocation(): void
+    {
+        DB::table('v2_server')->whereIn('id', [1,2])->update(['machine_id'=>null]);
+        $i = $this->enrollment(1, ['kind'=>'legacy','node_ids'=>[1,2]]);
+        DB::table('v2_server')->where('id', 2)->update(['enabled'=>false]);
+        self::assertSame('bootstrap_required', $this->admin('coverage', ['node_id'=>1], 'GET')['status']);
+        self::assertNull($this->service->find('installations', $i['id'])->revoked_at);
+    }
+
+    public function testBatchSummaryRefreshesStateAndCountsFromOneStatement(): void
+    {
+        [$ii,$release,$batch,$tasks] = $this->prepare();
+        $stale = $this->service->find('batches', $batch['id']);
+        $a = $this->claim($ii[0], $tasks[0]);
+        $this->send($ii[0], $tasks[0], $a, 1, 'failed', 'download_failed');
+        $summary = $this->service->dto('batches', $stale);
+        self::assertSame('completed', $summary['state']);
+        self::assertNotNull($summary['finished_at']);
+        self::assertSame(1, $summary['counts']['failed']);
+    }
+
+    public function testProgressReadsAndPreviewNeverWriteOrSweepExpiredTasks(): void
+    {
+        [$ii,$release,$batch,$tasks] = $this->prepare(2);
+        $this->claim($ii[0], $tasks[0]);
+        Carbon::setTestNow(now()->addSeconds(121));
+        $queries = $this->queriesDuring(function () use ($ii,$release,$batch,$tasks) {
+            foreach (['settings','releases','release-source','installations','batches',
+                'batches/'.$batch['id'],'batches/'.$batch['id'].'/tasks','tasks/'.$tasks[0].'/events'] as $path) {
+                $this->admin($path, [], 'GET');
+            }
+            $this->admin('batches/preview', ['release_id'=>$release['id'],'installation_ids'=>[$ii[1]['id']]]);
+        });
+        foreach ($queries as $query) {
+            self::assertMatchesRegularExpression('/^select /i', $query['query']);
+            self::assertStringNotContainsString('for update', strtolower($query['query']));
+        }
+        self::assertSame('claimed', $this->service->find('tasks', $tasks[0])->state);
+        $this->service->maintain();
+        self::assertSame('uncertain', $this->service->find('tasks', $tasks[0])->state);
+    }
+
+    public function testAgentQueryCostStaysBoundedWhenBatchGrows(): void
+    {
+        [$ii,$release,$batch,$tasks] = $this->prepare();
+        $i = $ii[0]; $a = $this->claim($i, $tasks[0]);
+        $poll = fn() => $this->service->poll($i['token'], $this->report($i));
+        $heartbeat = fn() => $this->service->heartbeat($i['token'], $tasks[0],
+            ['installation_id'=>$i['id'],'attempt_id'=>$a['attempt_id'],'lease_token'=>$a['lease_token']]);
+        $smallPoll = count($this->queriesDuring($poll));
+        $smallHeartbeat = count($this->queriesDuring($heartbeat));
+        $this->growQueuedBatch($batch['id'], 500);
+        self::assertLessThanOrEqual($smallPoll + 2, count($this->queriesDuring($poll)));
+        self::assertLessThanOrEqual($smallHeartbeat + 2, count($this->queriesDuring($heartbeat)));
+        foreach ($this->queriesDuring($heartbeat) as $query) {
+            self::assertStringNotContainsString('group by', strtolower($query['query']));
+            self::assertLessThan(50, count($query['bindings']));
+        }
+        $eventQueries = $this->queriesDuring(fn() => $this->send($i, $tasks[0], $a, 1, 'downloading'));
+        self::assertLessThan(45, count($eventQueries));
+        $readQueries = $this->queriesDuring(fn() => $this->admin('batches', [], 'GET'));
+        self::assertLessThan(20, count($readQueries));
+        $maintenance = $this->queriesDuring(fn() => $this->service->maintain());
+        foreach ($maintenance as $query) self::assertLessThan(50, count($query['bindings']));
+        $aggregates = array_filter($maintenance, fn($q) => str_contains(strtolower($q['query']), 'group by "state"'));
+        self::assertCount(0, $aggregates);
+        self::assertSame(500, $this->service->counts($batch['id'])['queued']);
+    }
+
+    public function testAnotherInstallationClaimPersistsExpiryAndBlocksPausedBatch(): void
+    {
+        [$ii,$release,$batch,$tasks] = $this->prepare(2, 2);
+        $this->claim($ii[0], $tasks[0]);
+        Carbon::setTestNow(now()->addSeconds(121));
+        $this->error('policy_changed', fn() => $this->claim($ii[1], $tasks[1]));
+        self::assertSame('uncertain', $this->service->find('tasks', $tasks[0])->state);
+        self::assertSame($tasks[0], $this->service->find('installations', $ii[0]['id'])->active_task_id);
+        self::assertSame('paused', $this->service->find('batches', $batch['id'])->state);
+        self::assertSame('queued', $this->service->find('tasks', $tasks[1])->state);
+    }
+
+    public function testExpiredTaskInAnotherBatchStillOccupiesGlobalCapacity(): void
+    {
+        [$ii,$release,$batch,$tasks] = $this->prepare(2, 1);
+        $other = $this->service->find('batches', $batch['id'])->getAttributes();
+        $other['id'] = (string) Str::uuid();
+        DB::table('v2_node_update_batches')->insert($other);
+        DB::table('v2_node_update_tasks')->where('id', $tasks[1])->update(['batch_id'=>$other['id']]);
+        $this->claim($ii[0], $tasks[0]);
+        Carbon::setTestNow(now()->addSeconds(121));
+        $this->error('capacity_exhausted', fn() => $this->claim($ii[1], $tasks[1]));
+        self::assertSame('uncertain', $this->service->find('tasks', $tasks[0])->state);
+        self::assertSame('paused', $this->service->find('batches', $batch['id'])->state);
+        self::assertSame('running', $this->service->find('batches', $other['id'])->state);
+    }
+
+    public function testCurrentFollowerPollDoesNotScanOthersAndMaintenanceStillQueuesThem(): void
+    {
+        [$ii,$release,$batch,$tasks] = $this->prepare(2);
+        $this->admin('batches/'.$batch['id'].'/cancel');
+        $this->admin('installations/policies', ['enabled'=>true,'installations'=>array_map(fn($i)=>['id'=>$i['id'],'revision'=>2], $ii)], 'PATCH');
+        // Cancellation due to disabled policy permits this version to be queued again.
+        DB::table('v2_node_update_tasks')->update(['code'=>'policy_disabled']);
+        $current = $this->report($ii[0], ['versions'=>['mi_node'=>'v1.2.3','xbctl'=>'v1.2.3'],
+            'installed_sha256'=>['mi_node'=>str_repeat('a',64),'xbctl'=>str_repeat('b',64)]]);
+        $queries = $this->queriesDuring(fn() => $this->service->poll($ii[0]['token'], $current));
+        self::assertLessThan(20, count($queries));
+        self::assertSame(1, $this->service->q('batches')->count());
+        $this->service->maintain();
+        self::assertSame(2, $this->service->q('batches')->count());
+        $queued = $this->service->q('tasks')->where('state','queued')->get();
+        self::assertCount(1, $queued); self::assertSame($ii[1]['id'], $queued[0]->installation_id);
+    }
+
+    public function testSimultaneousExpiryStillStopsUnexpiredPreinstallWork(): void
+    {
+        [$ii,$release,$batch,$tasks] = $this->prepare(3, 3);
+        $this->claim($ii[0], $tasks[0]); $this->claim($ii[1], $tasks[1]);
+        Carbon::setTestNow(now()->addSeconds(60));
+        $a = $this->claim($ii[2], $tasks[2]);
+        Carbon::setTestNow(now()->addSeconds(61));
+        $heartbeat = $this->service->heartbeat($ii[2]['token'], $tasks[2],
+            ['installation_id'=>$ii[2]['id'],'attempt_id'=>$a['attempt_id'],'lease_token'=>$a['lease_token']]);
+        self::assertFalse($heartbeat['allow_start']);
+        foreach (array_slice($tasks, 0, 2) as $task) self::assertSame('uncertain', $this->service->find('tasks', $task)->state);
+        $pending = $this->service->find('tasks', $tasks[2]);
+        self::assertSame('claimed', $pending->state);
+        self::assertTrue($pending->cancel_requested); self::assertSame('batch_paused', $pending->code);
     }
 
     public function testBatchAndTaskSummariesExposeVersionNodesAndFullCountsWithoutCredentials(): void
@@ -286,7 +457,10 @@ class NodeUpdateServiceTest extends TestCase
         $task = $poll['candidate']['task_id'];
         $claim = $this->service->claim($installation['token'], $task, ['installation_id'=>$installation['id'],'claim_id'=>(string)Str::uuid(),'policy_revision'=>$poll['candidate']['policy_revision']]);
         $this->send($installation, $task, $claim, 1, 'failed', 'download_failed');
-        self::assertNull($this->service->poll($installation['token'], $this->report($installation))['candidate']);
+        $pollQueries = $this->queriesDuring(function () use ($installation) {
+            self::assertNull($this->service->poll($installation['token'], $this->report($installation))['candidate']);
+        });
+        foreach ($pollQueries as $query) self::assertStringNotContainsString('follow_latest', $query['query']);
         self::assertSame(1, $this->service->q('tasks')->count());
         $report = $this->report($installation, ['versions'=>['mi_node'=>'v2.0.0','xbctl'=>'v2.0.0']]);
         self::assertNull($this->service->poll($installation['token'], $report)['candidate']);
@@ -486,11 +660,11 @@ class NodeUpdateServiceTest extends TestCase
         $source = new ReleaseSourceService($this->service);
         self::assertSame('v1.2.4', $source->sync()['latest']['version']);
         self::assertNull($source->status()['error']);
-        Http::swap(new Factory()); Http::fake(['*' => Http::response('not found', 404)]);
+        $this->resetHttp(); Http::fake(['*' => Http::response('not found', 404)]);
         $this->error('release_source_unavailable', fn() => $source->sync(), 503);
         self::assertSame('v1.2.4', $source->status()['latest']['version']);
         self::assertSame('release_source_unavailable', $source->status()['error']);
-        Http::swap(new Factory()); Http::fake(['*' => Http::response(str_repeat('x', 131073), 200)]);
+        $this->resetHttp(); Http::fake(['*' => Http::response(str_repeat('x', 131073), 200)]);
         $this->error('invalid_release_manifest', fn() => $source->sync(), 503);
         self::assertSame(2, $this->service->q('releases')->count());
     }
