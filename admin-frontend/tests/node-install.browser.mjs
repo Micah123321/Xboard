@@ -37,6 +37,8 @@ const rows = [
   {id:3,name:'待发现节点',online:5,installation_discovery:{discovered:false,last_seen_at:null,version:null}},
   {id:4,name:'独立节点',type:'snell',is_online:0}, {id:5,name:'旧版节点'},
   {id:6,name:'面板证书节点'}, {id:7,name:'已停用节点',enabled:false},
+  {id:8,name:'离线子节点',parent_id:2,is_online:0,installation_discovery:discovery},
+  {id:9,name:'待发现子节点',parent_id:2,installation_discovery:{discovered:false,last_seen_at:null,version:null}},
 ].map(n => ({...base,...n}))
 const defaults = {panel_url:'https://panel.example.test',cert_mode:'dns',cert_domain:'',cert_email:'',dns_provider:'cloudflare',cert_file:'',key_file:''}
 const command = id => 'printf synthetic-node-' + id
@@ -86,6 +88,8 @@ try {
       if(await dialog.isVisible()){const b=await dialog.boundingBox(); assert.ok(b.x>=0 && b.y>=0 && b.x+b.width<=width+1 && b.y+b.height<=height+1)}
       await page.screenshot({path:join(OUTPUT_DIR,width+'-'+name+'.png'),animations:'disabled'})
     }
+    assert.equal(await install('离线子节点').count(),0);assert.equal(await install('待发现子节点').count(),0);
+    await row('待发现子节点').scrollIntoViewIfNeeded();await snap('children');
     await offline.waitFor();assert.equal(await install('在线节点').count(),0);assert.equal(await install('独立节点').count(),0);assert.equal(await setup.count(),1);assert.equal(await install('旧版节点').count(),1)
     await offline.scrollIntoViewIfNeeded();await snap('nodes')
     let release;hold=new Promise(r=>{release=r});const arrived=new Promise(r=>{intercept=r})

@@ -66,6 +66,9 @@ class NodeInstallService
 
     public function installCommand(Server $node, Request $request, array $options = []): array
     {
+        if ((int) $node->parent_id > 0) {
+            throw new ApiException('子节点无需独立安装，请使用父节点的安装命令。', 422);
+        }
         if (!$node->enabled) {
             throw new ApiException('Node is disabled.', 422);
         }

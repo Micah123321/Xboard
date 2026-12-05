@@ -53,6 +53,7 @@ class NodeInstallServiceTest extends TestCase
             $t->increments('id');
             $t->string('type');
             $t->boolean('enabled');
+            $t->unsignedInteger('parent_id')->nullable();
             $t->text('protocol_settings')->nullable();
             $t->text('cert_config')->nullable();
             $t->timestamps();
@@ -272,6 +273,19 @@ class NodeInstallServiceTest extends TestCase
         self::assertTrue($response->headers->hasCacheControlDirective('no-store'));
         self::assertTrue($response->headers->hasCacheControlDirective('private'));
         return [$response->getStatusCode(), $response->getData(true)];
+    }
+
+    public function testChildCannotGenerateCommandOrSaveCertificate(): void
+    {
+        $this->persistNode(['cert_mode' => 'http', 'domain' => 'tls.example.test']);
+        DB::table('v2_server')->where('id', 17)->update(['parent_id' => 5]);
+        $before = (array) DB::table('v2_server')->sole();
+        foreach ([[], ['save_certificate' => true, 'options' => ['cert_domain' => 'changed.example.test']]] as $input) {
+            [$status, $body] = $this->callInstall($input);
+            self::assertSame(422, $status);
+            self::assertNull($body['data']);
+            self::assertSame($before, (array) DB::table('v2_server')->sole());
+        }
     }
 
     public function testExplicitDnsSaveUsesModelEventsAndSupportsLaterGeneration(): void

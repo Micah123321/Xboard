@@ -148,7 +148,8 @@ const installDialog = ref<{ name: string; result: NodeInstallResult } | null>(nu
 let installController: AbortController | undefined
 
 function canInstallNode(node: AdminNodeItem) {
-  return node.type !== 'snell' && (node.is_online === 0 || !node.installation_discovery?.discovered)
+  return !(Number(node.parent_id) > 0) && node.type !== 'snell'
+    && (node.is_online === 0 || !node.installation_discovery?.discovered)
 }
 
 async function installNode(node: AdminNodeItem) {
