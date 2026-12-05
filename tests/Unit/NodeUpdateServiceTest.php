@@ -755,6 +755,314 @@ class NodeUpdateServiceTest extends TestCase
         $this->error('invalid_credentials', fn()=>$this->service->autoEnroll($changed),401);
     }
 
+    private function recoveryRequest(bool $revoked = true): array
+    {
+        $previous=$this->automaticRequest();
+        $previous['auth']=['kind'=>'legacy','node_ids'=>[1],'token'=>'legacy-fixture-credential'];
+        $this->service->autoEnroll($previous);
+        if ($revoked) $this->service->find('installations',$previous['installation_id'])->forceFill(['revoked_at'=>now('UTC')])->save();
+        DB::table('v2_server')->where('id',1)->delete();
+        $request=$this->automaticRequest();
+        $request['auth']=['kind'=>'legacy','node_ids'=>[2],'token'=>'legacy-fixture-credential'];
+        $request['previous_installation_id']=$previous['installation_id'];
+        $request['previous_agent_token']=$previous['agent_token'];
+        return $request;
+    }
+
+    public function testAutomaticRecoveryReplacesDeletedLegacyScopeWithCurrentCredentials(): void
+    {
+        $request=$this->recoveryRequest();
+        $old=$this->service->find('installations',$request['previous_installation_id']);
+        $before=$old->getAttributes();
+        DB::table('v2_settings')->where('name','server_token')->update(['value'=>'rotated-panel-token']);
+        $request['auth']['token']='rotated-panel-token';
+        $result=$this->service->autoEnroll($request);
+        self::assertSame($request['installation_id'],$result['installation_id']);
+        self::assertSame(['kind'=>'legacy','node_ids'=>[2]],$result['scope']);
+        self::assertSame($before,$old->fresh()->getAttributes());
+        $new=$this->service->authenticate($request['agent_token'],$request['installation_id']);
+        self::assertFalse($new->policy_enabled); self::assertFalse($new->follow_latest);
+        self::assertSame(hash('sha256','rotated-panel-token'),$new->credential_hash);
+        self::assertSame(2,$this->service->q('installations')->count());
+        self::assertSame(0,$this->service->q('enrollments')->count());
+    }
+
+    public function testRecoveryReceiptUsesReservedSystemNamespaceAndContainsOnlyIdentityMetadata(): void
+    {
+        $previous=$this->automaticRequest(); $previous['installation_id']=strtoupper($previous['installation_id']);
+        $previous['auth']=['kind'=>'legacy','node_ids'=>[1],'token'=>'legacy-fixture-credential'];
+        $this->service->autoEnroll($previous);
+        DB::table('v2_server')->where('id',1)->delete();
+        $request=$this->automaticRequest();
+        $request['auth']=['kind'=>'legacy','node_ids'=>[2],'token'=>'legacy-fixture-credential'];
+        $request['previous_installation_id']=$previous['installation_id'];
+        $request['previous_agent_token']=$previous['agent_token'];
+        $this->service->autoEnroll($request);
+        $key=strtolower($previous['installation_id']);
+        $receipt=$this->service->q('requests')->where('admin_id',0)->where('key',$key)->firstOrFail();
+        $payload=['previous_installation_id'=>$previous['installation_id'],'installation_id'=>$request['installation_id']];
+        self::assertSame('POST /auto-enroll/recovery',$receipt->route);
+        self::assertSame($payload,$receipt->request_payload);
+        self::assertSame(['installation_id'=>$request['installation_id']],$receipt->response);
+        self::assertSame(Protocol::hash(['method'=>'POST','path'=>'/auto-enroll/recovery','body'=>$payload]),$receipt->request_hash);
+        self::assertSame([],DB::select('PRAGMA foreign_key_list(v2_node_update_requests)'));
+        $stored=json_encode(DB::table('v2_node_update_requests')->get());
+        foreach ([$previous['agent_token'],$request['agent_token'],$request['auth']['token']] as $secret) self::assertStringNotContainsString($secret,$stored);
+        $before=$receipt->getAttributes();
+        $this->error('validation_failed',fn()=>$this->service->admin(0,'PATCH','settings',['enabled'=>true,'max_concurrency'=>1,'revision'=>1],$key),422);
+        $this->admin('settings',['enabled'=>true,'max_concurrency'=>1,'revision'=>1],'PATCH',$key);
+        self::assertSame(2,$this->service->q('requests')->where('key',$key)->count());
+        self::assertSame($before,$receipt->fresh()->getAttributes());
+    }
+
+    public function testAutomaticRecoveryBindsOldProofToOneSuccessorEvenAfterRevocation(): void
+    {
+        $request=$this->recoveryRequest();
+        $this->service->autoEnroll($request);
+        $receipt=$this->service->q('requests')->where('admin_id',0)->firstOrFail();
+        $before=$receipt->getAttributes();
+        $other=$request; $other['installation_id']=(string)Str::uuid(); $other['agent_token']=Protocol::token();
+        $other['auth']['node_ids']=[3];
+        $this->error('scope_conflict',fn()=>$this->service->autoEnroll($other));
+        $bad=$other; $bad['previous_agent_token']=Protocol::token();
+        $this->error('invalid_credentials',fn()=>$this->service->autoEnroll($bad),401);
+        $this->admin('installations/'.$request['installation_id'].'/revoke');
+        $other['auth']['node_ids']=[2];
+        $this->error('scope_conflict',fn()=>$this->service->autoEnroll($other));
+        $this->error('invalid_credentials',fn()=>$this->service->autoEnroll($request),401);
+        self::assertSame($before,$receipt->fresh()->getAttributes());
+        self::assertSame(1,$this->service->q('requests')->where('admin_id',0)->count());
+        self::assertSame(2,$this->service->q('installations')->count());
+        self::assertNotNull($this->service->find('installations',$request['installation_id'])->revoked_at);
+    }
+
+    public function testAutomaticRecoveryAfterLostAckReturnsLiveScopeWithoutChangingHistoryOrPolicy(): void
+    {
+        $request=$this->recoveryRequest(false);
+        DB::table('v2_server')->whereIn('id',[2,3])->update(['machine_id'=>null]);
+        $request['auth']['node_ids']=[2,3];
+        $result=$this->service->autoEnroll($request);
+        $new=$this->service->find('installations',$result['installation_id']);
+        $new->forceFill(['policy_enabled'=>true,'follow_latest'=>true,'policy_revision'=>5])->save();
+        $beforeNew=$new->fresh()->getAttributes();
+        $old=$this->service->find('installations',$request['previous_installation_id']);
+        $beforeOld=$old->getAttributes();
+        $receipt=$this->service->q('requests')->where('admin_id',0)->firstOrFail(); $beforeReceipt=$receipt->getAttributes();
+        DB::table('v2_server')->where('id',3)->delete();
+        Carbon::setTestNow(now('UTC')->addMinute());
+        $replay=$this->service->autoEnroll($request);
+        self::assertSame(['installation_id'=>$new->id,'scope'=>['kind'=>'legacy','node_ids'=>[2]],'policy_revision'=>5],$replay);
+        $request['auth']['node_ids']=[2];
+        self::assertSame($replay,$this->service->autoEnroll($request));
+        self::assertSame($beforeNew,$new->fresh()->getAttributes());
+        self::assertSame($beforeOld,$old->fresh()->getAttributes());
+        self::assertSame($beforeReceipt,$receipt->fresh()->getAttributes());
+        $bad=$request; $bad['agent_token']=Protocol::token();
+        $this->error('scope_conflict',fn()=>$this->service->autoEnroll($bad));
+        $bad=$request; $bad['auth']['token']='wrong-panel-token';
+        $this->error('invalid_credentials',fn()=>$this->service->autoEnroll($bad),401);
+        self::assertSame($new->id,$this->service->authenticate($request['agent_token'],$new->id)->id);
+        $this->service->poll($request['agent_token'],$this->report(['id'=>$new->id]));
+        self::assertNull($new->fresh()->revoked_at);
+        self::assertSame(['kind'=>'legacy','node_ids'=>[2,3]],$new->fresh()->scope);
+        self::assertSame(['kind'=>'legacy','node_ids'=>[1]],$old->fresh()->scope);
+        DB::table('v2_settings')->where('name','server_token')->update(['value'=>'rotated-panel-token']);
+        $rotated=$request; $rotated['auth']['token']='rotated-panel-token';
+        $this->error('invalid_credentials',fn()=>$this->service->autoEnroll($rotated),401);
+        DB::table('v2_settings')->where('name','server_token')->update(['value'=>'legacy-fixture-credential']);
+        $this->admin('installations/'.$new->id.'/revoke');
+        $this->error('invalid_credentials',fn()=>$this->service->autoEnroll($request),401);
+        self::assertNotNull($new->fresh()->revoked_at);
+    }
+
+    public function testAutomaticRecoveryReplayRejectsAllSuccessorNodesDeleted(): void
+    {
+        $request=$this->recoveryRequest();
+        DB::table('v2_server')->whereIn('id',[2,3])->update(['machine_id'=>null]);
+        $request['auth']['node_ids']=[2,3];
+        $this->service->autoEnroll($request);
+        $new=$this->service->find('installations',$request['installation_id']); $before=$new->getAttributes();
+        DB::table('v2_server')->whereIn('id',[2,3])->delete();
+        $this->error('scope_mismatch',fn()=>$this->service->autoEnroll($request),403);
+        $this->error('invalid_credentials',fn()=>$this->service->authenticate($request['agent_token']),401);
+        self::assertSame($before,$new->fresh()->getAttributes());
+        self::assertSame(1,$this->service->q('requests')->where('admin_id',0)->count());
+        self::assertSame(2,$this->service->q('installations')->count());
+    }
+
+    public function testAutomaticRecoveryRevokesUnmarkedOrphanOnceAndReplaysWithoutResettingPolicies(): void
+    {
+        $request=$this->recoveryRequest(false);
+        $old=$this->service->find('installations',$request['previous_installation_id']);
+        $old->forceFill(['policy_enabled'=>true,'policy_revision'=>7])->save();
+        $result=$this->service->autoEnroll($request);
+        self::assertNotNull($old->fresh()->revoked_at);
+        self::assertFalse($old->fresh()->policy_enabled);
+        self::assertSame(8,$old->fresh()->policy_revision);
+        self::assertSame($result,$this->service->autoEnroll($request));
+        $new=$this->service->find('installations',$result['installation_id']);
+        $new->forceFill(['policy_enabled'=>true,'follow_latest'=>true,'policy_revision'=>5])->save();
+        $beforeOld=$old->fresh()->getAttributes(); $beforeNew=$new->fresh()->getAttributes();
+        Carbon::setTestNow(now('UTC')->addMinute());
+        self::assertSame(5,$this->service->autoEnroll($request)['policy_revision']);
+        self::assertSame($beforeOld,$old->fresh()->getAttributes());
+        self::assertSame($beforeNew,$new->fresh()->getAttributes());
+        self::assertSame(2,$this->service->q('installations')->count());
+    }
+
+    public function testAutomaticRecoveryFiltersDeletedNewNodesBeforeValidationAndReplay(): void
+    {
+        $request=$this->recoveryRequest();
+        DB::table('v2_server')->whereIn('id',[2,3])->update(['machine_id'=>null]);
+        $request['auth']['node_ids']=[3,999,1,2];
+        $result=$this->service->autoEnroll($request);
+        self::assertSame(['kind'=>'legacy','node_ids'=>[2,3]],$result['scope']);
+        self::assertSame($result,$this->service->autoEnroll($request));
+        $request['auth']['node_ids']=[2,3];
+        self::assertSame($result,$this->service->autoEnroll($request));
+        self::assertSame(2,$this->service->q('installations')->count());
+    }
+
+    public function testAutomaticRecoveryRejectsEmptyRemainingScopeAndExistingDisabledNodes(): void
+    {
+        $request=$this->recoveryRequest(false);
+        $request['auth']['node_ids']=[1,999];
+        $this->error('scope_mismatch',fn()=>$this->service->autoEnroll($request),403);
+        $request['auth']['node_ids']=[1,2];
+        DB::table('v2_server')->where('id',2)->update(['enabled'=>false]);
+        $this->error('scope_mismatch',fn()=>$this->service->autoEnroll($request),403);
+        self::assertNull($this->service->find('installations',$request['previous_installation_id'])->revoked_at);
+        self::assertSame(1,$this->service->q('installations')->count());
+    }
+
+    public function testAutomaticRecoveryValidatesOriginalNodeListBeforeFiltering(): void
+    {
+        $request=$this->recoveryRequest();
+        foreach ([[],[1,1,2],['1',2],[0,2],[-1,2],[true,2],[1.5,2],[[1],2],[1=>2],range(1,1001),'2'] as $ids) {
+            $request['auth']['node_ids']=$ids;
+            $this->error('validation_failed',fn()=>$this->service->autoEnroll($request),422);
+        }
+        $request['auth']['node_ids']=range(1,1000);
+        DB::table('v2_server')->update(['machine_id'=>null]);
+        self::assertSame([2,3,4,5,6],$this->service->autoEnroll($request)['scope']['node_ids']);
+    }
+
+    public function testAutomaticRecoveryRejectsOldScopeWithAnyRemainingNodeAndRechecksOnReplay(): void
+    {
+        $request=$this->recoveryRequest();
+        $result=$this->service->autoEnroll($request);
+        DB::table('v2_server')->insert(['id'=>1,'machine_id'=>null,'enabled'=>false]);
+        $this->error('scope_conflict',fn()=>$this->service->autoEnroll($request));
+        self::assertSame($result['installation_id'],$this->service->find('installations',$result['installation_id'])->id);
+        self::assertSame(2,$this->service->q('installations')->count());
+    }
+
+    public function testAutomaticRecoveryDoesNotReplaceManualRevocationWithRemainingLegacyNodes(): void
+    {
+        DB::table('v2_server')->whereIn('id',[1,2])->update(['machine_id'=>null]);
+        $previous=$this->automaticRequest();
+        $previous['auth']=['kind'=>'legacy','node_ids'=>[1,2],'token'=>'legacy-fixture-credential'];
+        $this->service->autoEnroll($previous);
+        $this->admin('installations/'.$previous['installation_id'].'/revoke');
+        $this->error('invalid_credentials',fn()=>$this->service->autoEnroll($previous),401);
+        DB::table('v2_server')->where('id',1)->delete();
+        $request=$this->automaticRequest();
+        $request['auth']=['kind'=>'legacy','node_ids'=>[3],'token'=>'legacy-fixture-credential'];
+        $request['previous_installation_id']=$previous['installation_id'];
+        $request['previous_agent_token']=$previous['agent_token'];
+        $this->error('scope_conflict',fn()=>$this->service->autoEnroll($request));
+        self::assertSame(1,$this->service->q('installations')->count());
+    }
+
+    public function testAutomaticRecoveryRejectsMachineScopes(): void
+    {
+        $request=$this->recoveryRequest();
+        $machine=$this->automaticRequest(3); $this->service->autoEnroll($machine);
+        $bad=$request;
+        $bad['previous_installation_id']=$machine['installation_id'];
+        $bad['previous_agent_token']=$machine['agent_token'];
+        DB::table('v2_server')->where('id',3)->delete();
+        $this->error('scope_conflict',fn()=>$this->service->autoEnroll($bad));
+        $request['auth']=$this->automaticRequest(2)['auth'];
+        $this->error('scope_conflict',fn()=>$this->service->autoEnroll($request));
+        self::assertSame(2,$this->service->q('installations')->count());
+    }
+
+    public function testAutomaticRecoveryRequiresOldAgentAndCurrentPanelCredentials(): void
+    {
+        $request=$this->recoveryRequest();
+        foreach ([['previous_installation_id'=>(string)Str::uuid()],['previous_agent_token'=>Protocol::token()]] as $change) {
+            $bad=array_replace($request,$change);
+            $this->error('invalid_credentials',fn()=>$this->service->autoEnroll($bad),401);
+        }
+        $bad=$request; $bad['auth']['token']='wrong-panel-token';
+        $this->error('invalid_credentials',fn()=>$this->service->autoEnroll($bad),401);
+        self::assertSame(1,$this->service->q('installations')->count());
+    }
+
+    public function testAutomaticRecoveryRequiresPairedWellFormedPreviousAndDistinctNewIdentity(): void
+    {
+        $request=$this->recoveryRequest();
+        foreach (['previous_installation_id','previous_agent_token'] as $field) {
+            $bad=$request; unset($bad[$field]);
+            $this->error('validation_failed',fn()=>$this->service->autoEnroll($bad),422);
+            foreach ([null,'bad'] as $value) {
+                $bad=$request; $bad[$field]=$value;
+                $this->error('validation_failed',fn()=>$this->service->autoEnroll($bad),422);
+            }
+        }
+        foreach (['installation_id','agent_token'] as $field) {
+            $bad=$request; $bad[$field]=$request['previous_'.$field];
+            $this->error('scope_conflict',fn()=>$this->service->autoEnroll($bad));
+        }
+        self::assertSame(1,$this->service->q('installations')->count());
+    }
+
+    public function testAutomaticRecoveryRejectsActivePointerAndEveryNonterminalTaskBeforeMaintenance(): void
+    {
+        $request=$this->recoveryRequest();
+        $old=$this->service->find('installations',$request['previous_installation_id']);
+        $old->forceFill(['active_task_id'=>(string)Str::uuid()])->save();
+        $this->error('scope_conflict',fn()=>$this->service->autoEnroll($request));
+        self::assertNotNull($old->fresh()->active_task_id);
+        $old->forceFill(['active_task_id'=>null])->save();
+        $release=$this->release();
+        $batch=$this->service->q('batches')->create(['id'=>(string)Str::uuid(),'release_id'=>$release['id'],'state'=>'running','created_by'=>1]);
+        $task=$this->service->q('tasks')->create(['id'=>(string)Str::uuid(),'batch_id'=>$batch->id,
+            'installation_id'=>$old->id,'release_snapshot'=>[],'policy_revision'=>1,'state'=>'queued']);
+        foreach (array_diff(Protocol::STATES,Protocol::TERMINAL) as $state) {
+            $task->forceFill(['state'=>$state])->save();
+            $this->error('scope_conflict',fn()=>$this->service->autoEnroll($request));
+            self::assertSame($state,$task->fresh()->state);
+            self::assertNull($old->fresh()->active_task_id);
+        }
+        self::assertSame(1,$this->service->q('installations')->count());
+        foreach (Protocol::TERMINAL as $state) {
+            $task->forceFill(['state'=>$state])->save();
+            self::assertSame($request['installation_id'],$this->service->autoEnroll($request)['installation_id']);
+        }
+        self::assertSame(2,$this->service->q('installations')->count());
+    }
+
+    public function testAutomaticRecoveryRetainsOverlapAndReplayIdentityChecks(): void
+    {
+        $request=$this->recoveryRequest(false);
+        $occupied=$this->automaticRequest(2); $this->service->autoEnroll($occupied);
+        $this->error('scope_conflict',fn()=>$this->service->autoEnroll($request));
+        self::assertSame(0,$this->service->q('requests')->where('admin_id',0)->count());
+        $this->admin('installations/'.$occupied['installation_id'].'/revoke');
+        $this->service->autoEnroll($request);
+        $bad=$request; $bad['agent_token']=Protocol::token();
+        $this->error('scope_conflict',fn()=>$this->service->autoEnroll($bad));
+        $bad=$request; $bad['auth']['node_ids']=[3];
+        $this->error('scope_conflict',fn()=>$this->service->autoEnroll($bad));
+        $bad=$request; $bad['installation_id']=(string)Str::uuid();
+        $this->error('scope_conflict',fn()=>$this->service->autoEnroll($bad));
+        $this->admin('installations/'.$request['installation_id'].'/revoke');
+        $this->error('invalid_credentials',fn()=>$this->service->autoEnroll($request),401);
+        self::assertSame(3,$this->service->q('installations')->count());
+    }
+
     public function testAutomaticallyRegisteredNodeCanCompleteAnOnlineUpdateWithoutTicket(): void
     {
         $request=$this->automaticRequest(); $result=$this->service->autoEnroll($request);
@@ -846,6 +1154,87 @@ class NodeUpdateServiceTest extends TestCase
         $ticket=$this->admin('enrollments',['scope'=>['kind'=>'machine','machine_id'=>2]]);
         $bad=array_replace($i['request'],['enrollment_id'=>$ticket['enrollment_id'],'enrollment_secret'=>$ticket['enrollment_secret']]);
         $this->error('scope_mismatch',fn()=>$this->service->enroll($bad),403);
+    }
+
+    public function testLegacyPartialDeletionKeepsAuthenticationPollAndHistoricalScope(): void
+    {
+        DB::table('v2_server')->whereIn('id',[1,2])->update(['machine_id'=>null]);
+        $scope=['kind'=>'legacy','node_ids'=>[2,1]];
+        $installation=$this->enrollment(1,$scope);
+        DB::table('v2_server')->where('id',1)->delete();
+        self::assertSame($scope,$this->service->authenticate($installation['token'],$installation['id'])->scope);
+        $this->service->poll($installation['token'],$this->report($installation));
+        $this->service->maintain();
+        $stored=$this->service->find('installations',$installation['id']);
+        self::assertNull($stored->revoked_at); self::assertSame($scope,$stored->scope);
+        self::assertSame(1,$stored->policy_revision);
+        $replay=['protocol_version'=>1,'installation_id'=>$installation['id'],'agent_token'=>$installation['token'],
+            'auth'=>['kind'=>'legacy','node_ids'=>[2],'token'=>'legacy-fixture-credential']];
+        $this->error('scope_conflict',fn()=>$this->service->autoEnroll($replay));
+        self::assertSame($scope,$stored->fresh()->scope);
+    }
+
+    public function testLegacyPartialDeletionStillRejectsAnyDisabledSurvivingNode(): void
+    {
+        DB::table('v2_server')->whereIn('id',[1,2,3])->update(['machine_id'=>null]);
+        $scope=['kind'=>'legacy','node_ids'=>[1,2,3]];
+        $installation=$this->enrollment(1,$scope);
+        DB::table('v2_server')->where('id',1)->delete();
+        DB::table('v2_server')->where('id',2)->update(['enabled'=>false]);
+        $this->error('invalid_credentials',fn()=>$this->service->authenticate($installation['token']),401);
+        $this->error('invalid_credentials',fn()=>$this->service->poll($installation['token'],$this->report($installation)),401);
+        $stored=$this->service->find('installations',$installation['id']);
+        self::assertNotNull($stored->revoked_at); self::assertSame($scope,$stored->scope);
+        DB::table('v2_server')->where('id',2)->update(['enabled'=>true]);
+        $this->error('invalid_credentials',fn()=>$this->service->authenticate($installation['token']),401);
+    }
+
+    public function testLegacyPartialDeletionStillRejectsInactiveMachine(): void
+    {
+        DB::table('v2_server')->whereIn('id',[1,2])->update(['machine_id'=>1]);
+        $scope=['kind'=>'legacy','node_ids'=>[1,2]];
+        $installation=$this->enrollment(1,$scope);
+        DB::table('v2_server')->where('id',1)->delete();
+        DB::table('v2_server_machine')->where('id',1)->update(['is_active'=>false]);
+        $this->error('invalid_credentials',fn()=>$this->service->authenticate($installation['token']),401);
+        $this->service->maintain();
+        $stored=$this->service->find('installations',$installation['id']);
+        self::assertNotNull($stored->revoked_at); self::assertSame($scope,$stored->scope);
+        DB::table('v2_server_machine')->where('id',1)->update(['is_active'=>true]);
+        $this->error('invalid_credentials',fn()=>$this->service->authenticate($installation['token']),401);
+    }
+
+    public function testLegacyAllNodesDeletedStillInvalidAndNeverRevivesRevokedInstallation(): void
+    {
+        DB::table('v2_server')->whereIn('id',[1,2])->update(['machine_id'=>null]);
+        $scope=['kind'=>'legacy','node_ids'=>[1,2]];
+        $installation=$this->enrollment(1,$scope);
+        DB::table('v2_server')->whereIn('id',[1,2])->delete();
+        $this->error('invalid_credentials',fn()=>$this->service->authenticate($installation['token']),401);
+        $this->error('invalid_credentials',fn()=>$this->service->poll($installation['token'],$this->report($installation)),401);
+        $stored=$this->service->find('installations',$installation['id']);
+        self::assertNotNull($stored->revoked_at); self::assertSame($scope,$stored->scope);
+        DB::table('v2_server')->insert(['id'=>2,'machine_id'=>null,'enabled'=>true]);
+        $this->error('invalid_credentials',fn()=>$this->service->authenticate($installation['token']),401);
+        self::assertSame($scope,$stored->fresh()->scope);
+    }
+
+    public function testInitialAutomaticAndTicketEnrollmentKeepStrictScopeValidation(): void
+    {
+        DB::table('v2_server')->whereIn('id',[1,2])->update(['machine_id'=>null]);
+        $request=$this->automaticRequest();
+        $request['auth']=['kind'=>'legacy','node_ids'=>[1,999],'token'=>'legacy-fixture-credential'];
+        $this->error('scope_mismatch',fn()=>$this->service->autoEnroll($request),403);
+        $request['auth']['node_ids']=[1,'999'];
+        $this->error('validation_failed',fn()=>$this->service->autoEnroll($request),422);
+        $this->error('scope_mismatch',fn()=>$this->admin('enrollments',['scope'=>['kind'=>'legacy','node_ids'=>[1,999]]]),403);
+        $ticket=$this->admin('enrollments',['scope'=>['kind'=>'legacy','node_ids'=>[1,2]]]);
+        DB::table('v2_server')->where('id',2)->delete();
+        $request['enrollment_id']=$ticket['enrollment_id']; $request['enrollment_secret']=$ticket['enrollment_secret'];
+        $request['auth']=['kind'=>'legacy','token'=>'legacy-fixture-credential'];
+        $this->error('scope_mismatch',fn()=>$this->service->enroll($request),403);
+        self::assertSame(0,$this->service->q('installations')->count());
+        self::assertNull($this->service->find('enrollments',$ticket['enrollment_id'])->consumed_at);
     }
 
     public function testCredentialResetsAndDisablePermanentlyRevoke(): void

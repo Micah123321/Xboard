@@ -21,16 +21,16 @@ class NodeUpdateService
         return $this->q($table)->create($values);
     }
 
-    public function atomic(callable $action, ?string $installationId = null)
+    public function atomic(callable $action, ?string $installationId = null, bool $sweep = true)
     {
-        $result=DB::transaction(function () use ($action, $installationId) {
+        $result=DB::transaction(function () use ($action, $installationId, $sweep) {
             // A real write takes SQLite's writer lock too; row locks serialize MySQL/PG.
             DB::table('v2_node_update_settings')->where('id',1)->update(['id'=>1]);
             $settings=$this->q('settings')->lockForUpdate()->find(1);
             if (!$settings) Protocol::fail('unavailable',503);
             // The settings row already serializes all update writers and capacity checks.
             // Do not lock historical batches or unrelated installations on every heartbeat.
-            $this->sweep($settings, $installationId);
+            if ($sweep) $this->sweep($settings, $installationId);
             try {
                 return DB::transaction(fn()=>$action($settings));
             } catch (NodeUpdateException $e) {
@@ -81,10 +81,19 @@ class NodeUpdateService
         } else Protocol::fail();
     }
 
+    private function liveScope(array $scope): array
+    {
+        if ($scope['kind'] === 'legacy') {
+            $scope['node_ids'] = Server::whereIn('id', $scope['node_ids'])->pluck('id')->all();
+            if (!$scope['node_ids']) Protocol::fail('scope_mismatch',403);
+        }
+        return $scope;
+    }
+
     private function validInstallation(Record $i): bool
     {
         if ($i->revoked_at) return false;
-        try { $this->validateScope($i->scope); } catch (NodeUpdateException $e) { return false; }
+        try { $this->validateScope($this->liveScope($i->scope)); } catch (NodeUpdateException $e) { return false; }
         $credential=$this->credential($i->scope);
         return $credential!==null && hash_equals($i->credential_hash,hash('sha256',$credential));
     }
@@ -112,9 +121,15 @@ class NodeUpdateService
 
     public function autoEnroll(array $data): array
     {
-        Protocol::fields($data, ['protocol_version','installation_id','agent_token','auth']);
+        Protocol::fields($data, ['protocol_version','installation_id','agent_token','auth'], ['previous_installation_id','previous_agent_token']);
         if ($data['protocol_version'] !== 1 || !is_array($data['auth'])) Protocol::fail();
         Protocol::uuid($data['installation_id']); Protocol::secret($data['agent_token']);
+        $recovery = array_key_exists('previous_installation_id', $data) || array_key_exists('previous_agent_token', $data);
+        if ($recovery) {
+            Protocol::uuid($data['previous_installation_id'] ?? null); Protocol::secret($data['previous_agent_token'] ?? null);
+            if (strcasecmp($data['installation_id'], $data['previous_installation_id']) === 0
+                || hash_equals($data['agent_token'], $data['previous_agent_token'])) Protocol::fail('scope_conflict',409);
+        }
         $auth = $data['auth'];
         Protocol::fields($auth, ($auth['kind'] ?? null) === 'machine'
             ? ['kind','machine_id','token'] : ['kind','node_ids','token']);
@@ -122,7 +137,26 @@ class NodeUpdateService
             || $auth['token'] === '' || strlen($auth['token']) > 4096) Protocol::fail();
         $scope = $auth['kind'] === 'machine' ? ['kind'=>'machine','machine_id'=>$auth['machine_id']]
             : ['kind'=>'legacy','node_ids'=>$auth['node_ids']];
-        return $this->atomic(function () use ($data, $auth, $scope) {
+        // Recovery checks tasks before maintenance can cancel them; replays leave old policy untouched.
+        return $this->atomic(function () use ($data, $auth, $scope, $recovery) {
+            $previous = null; $receipt = null;
+            if ($recovery) {
+                $previous = $this->q('installations')->lockForUpdate()->find($data['previous_installation_id']);
+                if (!$previous || !hash_equals($previous->token_hash, hash('sha256', $data['previous_agent_token']))) Protocol::fail('invalid_credentials',401);
+                // System receipts permanently bind each old proof to a single successor.
+                $receipt = $this->q('requests')->where('admin_id',0)->where('key',strtolower($previous->id))->lockForUpdate()->first();
+                if ($receipt && ($receipt->route !== 'POST /auto-enroll/recovery'
+                    || $receipt->response['installation_id'] !== $data['installation_id'])) Protocol::fail('scope_conflict',409);
+                if ($previous->scope['kind'] !== 'legacy' || $scope['kind'] !== 'legacy'
+                    || Server::whereIn('id', $previous->scope['node_ids'])->exists()
+                    || $previous->active_task_id !== null
+                    || $this->q('tasks')->where('installation_id', $previous->id)->whereNotIn('state', Protocol::TERMINAL)->exists()) Protocol::fail('scope_conflict',409);
+                $ids = $scope['node_ids'];
+                if (!is_array($ids) || !array_is_list($ids) || !$ids || count($ids)>1000) Protocol::fail();
+                foreach ($ids as $id) Protocol::integer($id);
+                if (count(array_unique($ids, SORT_REGULAR)) !== count($ids)) Protocol::fail();
+                $scope = $this->liveScope($scope);
+            }
             $this->validateScope($scope);
             if ($scope['kind'] === 'legacy') sort($scope['node_ids'], SORT_NUMERIC);
             $credential = $this->credential($scope);
@@ -131,12 +165,13 @@ class NodeUpdateService
             if ($existing) {
                 // Replays retain the original identity, policy and revocation decision.
                 if (!$this->validInstallation($existing)) Protocol::fail('invalid_credentials',401);
-                $existingScope = $existing->scope;
+                $existingScope = $recovery ? $this->liveScope($existing->scope) : $existing->scope;
                 if ($existingScope['kind'] === 'legacy') sort($existingScope['node_ids'], SORT_NUMERIC);
                 if (!hash_equals($existing->token_hash, hash('sha256', $data['agent_token']))
                     || Protocol::hash($existingScope) !== Protocol::hash($scope)) Protocol::fail('scope_conflict',409);
-                return ['installation_id'=>$existing->id,'scope'=>$existing->scope,'policy_revision'=>$existing->policy_revision];
+                return ['installation_id'=>$existing->id,'scope'=>$recovery ? $existingScope : $existing->scope,'policy_revision'=>$existing->policy_revision];
             }
+            if ($receipt) Protocol::fail('scope_conflict',409);
             if ($this->q('installations')->where('token_hash', hash('sha256', $data['agent_token']))->exists()) Protocol::fail('scope_conflict',409);
             $this->overlap($scope);
             $installation = $this->q('installations')->create([
@@ -146,8 +181,17 @@ class NodeUpdateService
                 'versions'=>['mi_node'=>null,'xbctl'=>null],'installed_sha256'=>['mi_node'=>null,'xbctl'=>null],
                 'capability'=>['status'=>'unsupported','reason'=>'not_reported'],
             ]);
+            if ($previous) {
+                $payload = ['previous_installation_id'=>$previous->id,'installation_id'=>$installation->id];
+                $this->create('requests', ['admin_id'=>0,'key'=>strtolower($previous->id),'route'=>'POST /auto-enroll/recovery',
+                    'request_hash'=>Protocol::hash(['method'=>'POST','path'=>'/auto-enroll/recovery','body'=>$payload]),
+                    'request_payload'=>$payload,'response'=>['installation_id'=>$installation->id]]);
+                if (!$previous->revoked_at) {
+                    $previous->forceFill(['revoked_at'=>now('UTC'),'policy_enabled'=>false,'policy_revision'=>$previous->policy_revision+1])->save();
+                }
+            }
             return ['installation_id'=>$installation->id,'scope'=>$installation->scope,'policy_revision'=>1];
-        });
+        }, null, !$recovery);
     }
 
     public function enroll(array $d): array
@@ -613,6 +657,7 @@ class NodeUpdateService
 
     public function admin(int $admin, string $method, string $path, array $d, ?string $key = null): array
     {
+        Protocol::integer($admin); // Administrator zero is reserved for permanent system receipts.
         $write=$method!=='GET' && $path!=='batches/preview';
         if (!$write) {
             // Viewing progress must never wait for the rollout writer lock or run maintenance.
