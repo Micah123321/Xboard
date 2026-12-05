@@ -37,7 +37,7 @@ try {
   for (const [width,height] of [[1440,1000],[390,844]]) {
     const ctx = await browser.newContext({viewport:{width,height},locale:'zh-CN',serviceWorkers:'block'})
     await ctx.grantPermissions(['clipboard-read','clipboard-write'],{origin})
-    await ctx.addInitScript(() => {window.settings={secure_path:'fixture-admin',title:'节点安装配置'};sessionStorage.setItem('xboard_admin_auth','synthetic-session')})
+    await ctx.addInitScript(() => {sessionStorage.setItem('xboard_admin_auth','synthetic-session')})
     let settings = {node_install_panel_url:null,node_install_dns_provider:'',node_install_cf_api_token:null,node_install_ali_access_key_id:null,node_install_ali_access_key_secret:null,server_bandwidth_check_interval:3600,server_bandwidth_check_threshold_mbps:8}
     const saves = [], installs = []
     const command = "bash <(curl -fsSL https://example.test/install.sh) -a '"+fixedPanel+"' -t 'synthetic-node-token' -n '342' --cert-domain '"+tlsDomain+"' --cert-mode dns --cert-dns-env 'CF_API_TOKEN=fixture-dns-token' --cert-dns-provider cloudflare"
@@ -48,6 +48,7 @@ try {
       const req=route.request(), url=new URL(req.url()), path=url.pathname
       if(url.origin!==origin){errors.push('external request');return route.abort()}
       if(!path.startsWith('/api/'))return route.continue()
+      if(!path.startsWith('/api/v2/fixture-admin/')){errors.push('missing admin API prefix: '+path);return route.fulfill({status:404,json:{message:'Admin prefix missing'}})}
       const reply = data => route.fulfill({json:{data}})
       if(path.endsWith('/config/fetch'))return reply({server:settings})
       if(path.endsWith('/config/save')&&req.method()==='POST'){
