@@ -17,7 +17,10 @@ class AiCreditClient
             'EXPIRE' => $request->withRequestMiddleware(fn ($message) => $message->withoutHeader('Content-Type'))->send('POST', $url . '/' . rawurlencode($externalRef) . '/expire'),
             default => $request->get($url . '/' . rawurlencode($externalRef)),
         };
-        if ($method === 'GET' && $response->status() === 404) return null;
+        if ($method === 'GET' && $response->status() === 404
+            && $response->json('error.code') === 'EXTERNAL_REWARD_NOT_FOUND') {
+            return null;
+        }
         if (!$response->successful()) {
             // Never propagate upstream bodies: they may contain a redeem code or credentials.
             throw new ApiException('发码服务暂未完成处理（HTTP ' . $response->status() . '），系统将核对原请求', 503);
