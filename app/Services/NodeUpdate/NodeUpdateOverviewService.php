@@ -46,19 +46,19 @@ class NodeUpdateOverviewService
         $rows = []; $registeredNodes = []; $records = [];
         foreach ($installations as $installation) {
             $key = strtolower($installation->id);
-            $records[$key] = $installation;
-            $row = $this->emptyRow($key);
             $scope = $installation->scope;
-            if ($scope['kind'] === 'machine') $row['nodes'] = $nodesByMachine[$scope['machine_id']] ?? [];
+            $boundNodes = [];
+            if ($scope['kind'] === 'machine') $boundNodes = $nodesByMachine[$scope['machine_id']] ?? [];
             else foreach ($scope['node_ids'] as $nodeId) {
-                if (isset($nodesById[$nodeId])) $row['nodes'][$nodeId] = $nodesById[$nodeId];
+                if (isset($nodesById[$nodeId])) $boundNodes[$nodeId] = $nodesById[$nodeId];
             }
-            $registeredNodes[$key] = array_fill_keys(array_keys($row['nodes']), true);
-            $row['last_seen_at'] = Protocol::time($installation->last_seen_at);
-            $rows[$key] = $row;
+            // Historical registrations with no remaining nodes are not current associations.
+            if (!$boundNodes) continue;
+            $records[$key] = $installation;
+            $registeredNodes[$key] = array_fill_keys(array_keys($boundNodes), true);
         }
 
-        // Join the complete discovery inventory before pagination, using one database read.
+        // Only reports joined to existing nodes create rows; group before filtering and pagination.
         foreach ($this->discoveries->inventory() as $discovery) {
             $key = strtolower($discovery['installation_id']);
             $rows[$key] ??= $this->emptyRow($key);
@@ -86,11 +86,8 @@ class NodeUpdateOverviewService
             if (isset($input['capability_status'])
                 && (!$installation || ($installation->capability['status'] ?? null) !== $input['capability_status'])) return false;
             if (isset($input['node_id']) && !in_array($input['node_id'], array_column($row['nodes'], 'id'), true)) return false;
-            if (isset($input['machine_id'])) {
-                $scope = $installation?->scope;
-                if (!(($scope['kind'] ?? null) === 'machine' && $scope['machine_id'] === $input['machine_id'])
-                    && !in_array($input['machine_id'], array_column($row['nodes'], 'machine_id'), true)) return false;
-            }
+            if (isset($input['machine_id'])
+                && !in_array($input['machine_id'], array_column($row['nodes'], 'machine_id'), true)) return false;
             return true;
         }));
         usort($rows, static function ($a, $b) {

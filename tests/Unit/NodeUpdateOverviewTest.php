@@ -111,7 +111,7 @@ class NodeUpdateOverviewTest extends TestCase
         ], $extra));
     }
 
-    public function testAllDiscoveryNodesMergeWithFullScopeAndWhitelistedDto(): void
+    public function testOnlyReportedNodesMergeWithFullScopeAndWhitelistedDto(): void
     {
         $first = $this->node(328, 7);
         $second = $this->node(376, 8);
@@ -133,7 +133,7 @@ class NodeUpdateOverviewTest extends TestCase
         self::assertSame($this->managed->dto('installations', $installation), $row['installation']);
         self::assertSame([328, 376], array_column($row['discoveries'], 'node_id'));
         self::assertSame($status, $row['discoveries'][0]['enrollment_status']);
-        self::assertSame([328, 376, 500], array_column($row['nodes'], 'id'));
+        self::assertSame([328, 376], array_column($row['nodes'], 'id'));
         self::assertSame([376], $row['scope_mismatch_node_ids']);
         self::assertSame('2026-10-31T12:00:00Z', $row['last_seen_at']);
         self::assertFalse($row['installation']['online']);
@@ -149,7 +149,7 @@ class NodeUpdateOverviewTest extends TestCase
         }
     }
 
-    public function testSingleSourceRevokedAndNodelessInstallationsRemainVisibleInStableOrder(): void
+    public function testOnlyReportedInstallationsRemainVisibleInStableOrder(): void
     {
         $this->node(20, 7);
         $managed = $this->installation($this->id(3), ['kind' => 'machine', 'machine_id' => 7],
@@ -161,22 +161,18 @@ class NodeUpdateOverviewTest extends TestCase
         $this->installation($this->id(4), ['kind' => 'legacy', 'node_ids' => [9999]]);
         $this->discover($this->node(10), $this->id(1));
         $first = $this->service->listing(['page_size' => 100]);
-        $second = $this->service->listing(['page_size' => 100]);
-        self::assertSame($first, $second);
-        self::assertSame(5, $first['total']);
-        self::assertSame([$this->id(1), $this->id(2), $this->id(3), $this->id(4), $this->id(5)],
-            array_column($first['items'], 'installation_id'));
+        self::assertSame($first, $this->service->listing(['page_size' => 100]));
+        self::assertSame(2, $first['total']);
+        self::assertSame([$this->id(1), $this->id(2)], array_column($first['items'], 'installation_id'));
         self::assertNotNull($first['items'][1]['installation']['revoked_at']);
         self::assertSame([30], $first['items'][1]['scope_mismatch_node_ids']);
-        self::assertSame([], $first['items'][2]['discoveries']);
-        self::assertSame('2026-11-01T00:00:00Z', $first['items'][2]['last_seen_at']);
-        self::assertSame([], $first['items'][3]['nodes']);
-        self::assertNull($first['items'][3]['last_seen_at']);
-        self::assertSame([$this->id(5)], array_column($this->service->listing(['machine_id' => '99'])['items'], 'installation_id'));
+        self::assertSame([30], array_column($first['items'][1]['nodes'], 'id'));
+        self::assertSame(0, $this->service->listing(['machine_id' => '99'])['total']);
+        self::assertSame(0, $this->service->listing(['machine_id' => '7'])['total']);
         self::assertNull($managed->fresh()->revoked_at);
     }
 
-    public function testFiltersMatchNodeUnionAndRetainCompleteBindingsAndDiscoveries(): void
+    public function testFiltersMatchReportedNodesAndKeepRegistrationScope(): void
     {
         $this->node(328, 7);
         $this->node(500, 7);
@@ -186,21 +182,61 @@ class NodeUpdateOverviewTest extends TestCase
         $this->discover($this->node(433, 8), $this->id(2));
         $this->installation($this->id(3), ['kind' => 'legacy', 'node_ids' => [500]],
             ['capability' => ['status' => 'unsupported', 'reason' => 'fixture']]);
-        foreach ([['node_id' => '376'], ['node_id' => 328], ['machine_id' => '8', 'node_id' => '500'],
+        foreach ([['node_id' => '376'], ['machine_id' => '8', 'node_id' => '376'],
             ['capability_status' => 'supported']] as $filter) {
             $page = $this->service->listing($filter);
             self::assertSame(1, $page['total']);
             self::assertSame($this->id(1), $page['items'][0]['installation_id']);
-            self::assertSame([328, 376, 500], array_column($page['items'][0]['nodes'], 'id'));
+            self::assertSame([376], array_column($page['items'][0]['nodes'], 'id'));
             self::assertSame([376], array_column($page['items'][0]['discoveries'], 'node_id'));
             self::assertSame([328, 500], $page['items'][0]['installation']['scope']['node_ids']);
         }
         self::assertSame(2, $this->service->listing(['machine_id' => 8])['total']);
-        self::assertSame(2, $this->service->listing(['node_id' => 500])['total']);
-        $unsupported = $this->service->listing(['capability_status' => 'unsupported']);
-        self::assertSame([$this->id(3)], array_column($unsupported['items'], 'installation_id'));
-        self::assertSame(0, $this->service->listing(['capability_status' => 'unsupported', 'machine_id' => 8])['total']);
-        self::assertSame(0, $this->service->listing(['node_id' => 999])['total']);
+        foreach ([['node_id' => 328], ['node_id' => 500], ['machine_id' => 7],
+            ['capability_status' => 'unsupported'], ['node_id' => 999]] as $filter) {
+            self::assertSame(0, $this->service->listing($filter)['total']);
+        }
+    }
+
+    public function testDeletedBindingsDisappearAndReportsMoveBetweenInstallations(): void
+    {
+        $old = $this->node(173);
+        $current = $this->node(452);
+        $installation = $this->installation($this->id(1), ['kind' => 'legacy', 'node_ids' => [173]],
+            ['revoked_at' => '2026-10-30 12:00:00']);
+        $this->discover($old, $installation->id);
+        $this->discover($current, $installation->id);
+        self::assertNotNull($this->service->listing([])['items'][0]['installation']);
+        DB::table('v2_server')->where('id', 173)->delete();
+        $page = $this->service->listing([]);
+        self::assertSame(1, $page['total']);
+        self::assertSame([452], array_column($page['items'][0]['nodes'], 'id'));
+        self::assertNull($page['items'][0]['installation']);
+        self::assertSame([], $page['items'][0]['scope_mismatch_node_ids']);
+        self::assertSame(0, $this->service->listing(['capability_status' => 'supported'])['total']);
+        self::assertNotNull($installation->fresh()->revoked_at);
+        $this->discover($current, $this->id(2));
+        self::assertSame([$this->id(2)], array_column($this->service->listing([])['items'], 'installation_id'));
+        DB::table('v2_server')->where('id', 452)->delete();
+        self::assertSame(0, $this->service->listing([])['total']);
+        self::assertSame([], $this->service->listing([])['items']);
+        self::assertNotNull($installation->fresh());
+    }
+
+    public function testMachineRegistrationDisappearsAfterLastBindingDeletion(): void
+    {
+        $bound = $this->node(10, 7);
+        $other = $this->node(20, 8);
+        $installation = $this->installation($this->id(1), ['kind' => 'machine', 'machine_id' => 7]);
+        $this->discover($bound, $installation->id);
+        $this->discover($other, $installation->id);
+        DB::table('v2_server')->where('id', 10)->delete();
+        $page = $this->service->listing([]);
+        self::assertSame(1, $page['total']);
+        self::assertNull($page['items'][0]['installation']);
+        self::assertSame([20], array_column($page['items'][0]['nodes'], 'id'));
+        self::assertSame(0, $this->service->listing(['machine_id' => 7])['total']);
+        self::assertSame(1, $this->service->listing(['machine_id' => 8])['total']);
     }
 
     public function testGroupingPrecedesPaginationAcrossMoreThanTwentyDiscoveryPages(): void
@@ -249,7 +285,7 @@ class NodeUpdateOverviewTest extends TestCase
             }
         };
         for ($id = 1; $id <= 25; $id++) {
-            $this->node($id, 7);
+            $this->discover($this->node($id, 7), $this->id($id));
             $this->installation($this->id($id), ['kind' => 'legacy', 'node_ids' => [$id]]);
         }
         $before = DB::table('v2_node_update_installations')->orderBy('id')->get()->toJson();
