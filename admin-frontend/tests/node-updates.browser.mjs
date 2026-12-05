@@ -2,10 +2,10 @@ import assert from 'node:assert/strict'
 import { readFile, mkdir, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { resolve, extname, sep } from 'node:path'
-import { createRequire } from 'node:module'
-const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || 'playwright')
-const root = resolve(process.env.ADMIN_BUILD_OUT_DIR || 'dist-node-updates-merged-review')
-const output = resolve(root, 'browser-evidence'); await mkdir(output, { recursive: true })
+import { pathToFileURL } from 'node:url'
+const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ? pathToFileURL(process.env.PLAYWRIGHT_MODULE).href : 'playwright')
+const root = resolve(process.env.ASSET_DIR || process.env.ADMIN_BUILD_OUT_DIR || 'dist-node-updates-merged-review')
+const output = resolve(process.env.OUTPUT_DIR || root, 'browser-evidence'); await mkdir(output, { recursive: true })
 const server = createServer(async (req, res) => {
  try { const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname); const file = resolve(root, (pathname.startsWith('/assets/admin/') ? pathname.slice('/assets/admin/'.length) : '') || 'index.html'); if (!file.startsWith(root + sep)) throw Error('path'); const body = await readFile(file); res.setHeader('Content-Type', ({ '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' })[extname(file)] || 'application/octet-stream'); res.end(body) } catch { res.writeHead(404); res.end() }
 })
@@ -20,28 +20,80 @@ rows[0].discoveries[1].version = 'v1.1.0'
 rows[1].discoveries[1].enrollment_status = { state: 'retrying', stage: 'enroll', code: 'invalid_credentials', updated_at: stamp }
 rows[3].installation.revoked_at = stamp; rows[4].installation.scope.node_ids = [999]; rows[4].scope_mismatch_node_ids = [502]
 const second = row('install-b', [398, 433]); const writes = [], requests = [], errors = [], unexpected = []
+const blockers = [
+ { batch_id: 'outside-list', release_version: 'v1.8.1', state: 'paused', manual: false, queued: 2, active: 1, uncertain: 3, reason: 'task_uncertain' },
+ { batch_id: 'manual-fixed', release_version: 'v1.7.0', state: 'running', manual: true, queued: 4, active: 2, uncertain: 0, reason: 'batch_running' },
+]
+const settings = { enabled: true, revision: 4, max_concurrency: 5 }
+let scheduler = { state: 'blocked', blockers }, settingsGate, failSettings = false
+const settingsWrites = []
+const batchCounts = { queued: 2, claimed: 1, downloading: 0, verifying_artifacts: 0, installing: 0, verifying: 0, succeeded: 0, failed: 0, canceled: 1, skipped: 0, rolling_back: 0, rolled_back: 0, rollback_failed: 0, uncertain: 3 }
 const browser = await chromium.launch({ headless: true, ...(process.env.BROWSER_CHANNEL ? { channel: process.env.BROWSER_CHANNEL } : {}), ...(process.env.BROWSER_EXECUTABLE ? { executablePath: process.env.BROWSER_EXECUTABLE } : {}) })
 try {
  const context = await browser.newContext({ viewport: { width: 1600, height: 1200 }, serviceWorkers: 'block' })
  await context.addInitScript(() => { window.settings = { secure_path: 'fixture', title: 'Xboard Admin' }; sessionStorage.setItem('xboard_admin_auth', 'Bearer synthetic-fixture') })
  await context.route('**/*', async route => {
   const request = route.request(), url = new URL(request.url());
+  if (url.origin !== origin) { unexpected.push(request.url()); return route.abort() }
   if (url.pathname.includes('/api/')) {
    requests.push(url.pathname); const endpoint = url.pathname.split('/server/update')[1]; let data = {}
-   if (endpoint === '/overview') { const page = Number(url.searchParams.get('page') || 1); data = { items: page === 1 ? rows : [second], page, page_size: 20, total: 21 } }
-   else if (endpoint === '/settings') data = { enabled: false, revision: 1, max_concurrency: 5 }
+   if (request.method() === 'GET' && url.pathname === '/api/v2/fixture/system/getSystemStatus') data = {}
+   else if (endpoint === '/overview') { const page = Number(url.searchParams.get('page') || 1); data = { items: page === 1 ? rows : [second], page, page_size: 20, total: 21 } }
+   else if (endpoint === '/settings' && request.method() === 'PATCH') {
+    const body = request.postDataJSON(); settingsWrites.push(body)
+    settings.max_concurrency = body.max_concurrency; settings.enabled = body.enabled; settings.revision++
+    data = { ...settings }
+   } else if (endpoint === '/settings' && request.method() === 'GET') {
+    if (settingsGate) await settingsGate
+    if (failSettings) return route.fulfill({ status: 503, json: { error: { code: 'fixture_unavailable', message: '合成故障' } } })
+    data = { ...settings, ...(scheduler ? { scheduler } : {}) }
+   } else if (endpoint === '/batches/outside-list') data = { id: blockers[0].batch_id, release_version: blockers[0].release_version, state: 'paused', counts: batchCounts, max_concurrency: 3, fail_pause_after: 1, created_at: stamp, finished_at: null }
+   else if (endpoint === '/batches/outside-list/tasks') data = { page: 1, page_size: 20, total: 1, items: [{ id: 'superseded-task', state: 'canceled', installation_id: 'install-a', code: 'release_superseded' }] }
    else if (endpoint === '/release-source') data = { latest: { id: 'release', version: 'v2.0.0' }, url: 'https://fixture.invalid/releases', checked_at: stamp, error: null }
    else if (endpoint === '/releases') data = { items: [], page: 1, page_size: 20, total: 0 }
-   else if (endpoint === '/installations/policies') { const body = request.postDataJSON(); writes.push(body); data = { items: body.installations.map(item => { const target = [...rows, second].find(row => row.installation_id === item.id).installation; target.policy = { enabled: body.enabled, follow_latest: body.enabled, target_release_id: null, revision: item.revision + 1 }; return { id: item.id, policy: target.policy } }), updated_count: body.installations.length, global_enabled: false } }
-   else if (endpoint) unexpected.push(endpoint)
+   else if (endpoint === '/installations/policies') { const body = request.postDataJSON(); writes.push(body); data = { items: body.installations.map(item => { const target = [...rows, second].find(row => row.installation_id === item.id).installation; target.policy = { enabled: body.enabled, follow_latest: body.enabled, target_release_id: null, revision: item.revision + 1 }; return { id: item.id, policy: target.policy } }), updated_count: body.installations.length, global_enabled: settings.enabled } }
+   else unexpected.push(request.method() + ' ' + url.pathname)
    await route.fulfill({ json: { data } }); return
   }
   if (url.origin === origin && request.method() === 'GET') return route.continue()
   unexpected.push(request.url()); await route.abort()
  })
- const page = await context.newPage(); page.on('pageerror', e => errors.push(e.message)); page.on('console', m => { if (m.type() === 'error') errors.push(m.text()) })
+ const page = await context.newPage(), expectedConsole = []; page.on('pageerror', e => errors.push(e.message)); page.on('console', m => {
+  if (m.type() !== 'error') return
+  if (failSettings && m.location().url.endsWith('/settings') && m.text().includes('503')) expectedConsole.push(m.text())
+  else errors.push(m.text())
+ })
  await page.goto(pageUrl, { waitUntil: 'networkidle' })
  const table = page.locator('.overview-table'); await table.getByText('测试节点 328', { exact: true }).waitFor()
+ const card = page.locator('.global-settings'), status = card.getByRole('region', { name: '自动更新调度' })
+ const refresh = page.getByRole('button', { name: '刷新', exact: true })
+ const label = text => status.getByText(text, { exact: true })
+ await label('调度受阻').waitFor(); assert.equal(await status.getByRole('listitem').count(), 2)
+ const blocked = status.getByRole('listitem').filter({ hasText: 'v1.8.1' })
+ for (const text of ['自动批次 · 任务结果待人工核验', '排队 2', '执行中 1', '待核验 3']) await blocked.getByText(text, { exact: true }).waitFor()
+ await label('手动批次 · 批次仍在运行').waitFor()
+ await card.scrollIntoViewIfNeeded(); await page.screenshot({ path: resolve(output, 'scheduler-desktop.png') })
+ await page.setViewportSize({ width: 390, height: 844 }); await card.scrollIntoViewIfNeeded()
+ assert.ok(await card.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth))
+ await page.screenshot({ path: resolve(output, 'scheduler-mobile.png') })
+ await page.setViewportSize({ width: 1600, height: 1200 }); await blocked.getByRole('button', { name: 'v1.8.1 批次任务详情' }).click()
+ const batchDrawer = page.getByRole('dialog', { name: '批次与任务' }); await batchDrawer.getByText('已由更新版本接替', { exact: true }).waitFor()
+ assert.match(await batchDrawer.innerText(), /批次 ID：outside-list/)
+ assert.ok(requests.some(p => p.endsWith('/batches/outside-list/tasks'))); assert.ok(!requests.some(p => p.endsWith('/batches')))
+ await batchDrawer.screenshot({ path: resolve(output, 'scheduler-details.png'), animations: 'disabled' })
+ await page.keyboard.press('Escape'); await batchDrawer.waitFor({ state: 'hidden' })
+ await card.getByRole('button', { name: '修改全局设置' }).click()
+ const edit = page.getByRole('dialog', { name: '全局更新设置' }); await edit.getByRole('spinbutton').fill('7'); await edit.getByRole('spinbutton').press('Tab')
+ await edit.getByRole('button', { name: '保存修订 4' }).click(); await edit.waitFor({ state: 'hidden' })
+ assert.deepEqual(settingsWrites, [{ enabled: true, max_concurrency: 7, revision: 4 }]); await card.getByText('并发上限 7 · 修订 5', { exact: true }).waitFor()
+ scheduler = { state: 'ready', blockers: [] }; await refresh.click(); await label('调度就绪').waitFor(); assert.equal(await status.getByRole('listitem').count(), 0)
+ await card.screenshot({ path: resolve(output, 'scheduler-ready.png') })
+ let releaseSettings; settingsGate = new Promise(done => { releaseSettings = done }); failSettings = true
+ try { await refresh.click(); await label('正在读取').waitFor(); assert.equal(await label('调度就绪').count(), 0) } finally { releaseSettings(); settingsGate = undefined }
+ await label('调度状态读取失败，请刷新重试。').waitFor(); assert.equal(await label('调度就绪').count(), 0)
+ failSettings = false; scheduler = undefined; await refresh.click(); await status.getByText('服务端未返回调度状态。', { exact: false }).waitFor(); await label('状态未知').waitFor()
+ assert.equal(await label('调度就绪').count(), 0)
+ scheduler = { state: 'disabled', blockers: [] }; settings.enabled = false; await refresh.click(); await label('调度已关闭').waitFor()
  assert.equal(await table.locator('.el-table__body tbody > tr').count(), 5)
  const a = table.locator('.el-table__row').filter({ hasText: '测试节点 328' }); assert.match(await a.innerText(), /376/); assert.match(await a.innerText(), /节点上报版本有差异/)
  await a.locator('.el-checkbox').click()
@@ -57,5 +109,5 @@ try {
  const mismatch = table.locator('.el-table__row').filter({ hasText: '测试节点 502' }); assert.match(await mismatch.innerText(), /节点 999/); assert.match(await mismatch.innerText(), /#502/)
  await page.setViewportSize({ width: 390, height: 844 }); await dialog.waitFor({ state: 'hidden' }); await table.scrollIntoViewIfNeeded(); await page.waitForTimeout(400); await page.screenshot({ path: resolve(output, 'mobile.png'), fullPage: true }); assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)); assert.ok(await table.locator('.el-scrollbar__wrap').first().evaluate(el => el.scrollWidth > el.clientWidth))
  assert.deepEqual(errors, []); assert.deepEqual(unexpected, []); assert.ok(requests.every(url => !url.endsWith('/installations') && !url.endsWith('/discoveries')))
- const report = { passed: true, pageUrl, viewports: ['1600x1200', '390x844'], writes, errors, unexpected, screenshots: ['desktop.png', 'diagnostic.png', 'mobile.png'].map(name => resolve(output, name)) }; await writeFile(resolve(output, 'report.json'), JSON.stringify(report, null, 2)); console.log(JSON.stringify(report))
+ const report = { passed: true, pageUrl, viewports: ['1600x1200', '390x844'], writes, settingsWrites, expectedConsole, errors, unexpected, screenshots: ['scheduler-desktop.png', 'scheduler-mobile.png', 'scheduler-details.png', 'scheduler-ready.png', 'desktop.png', 'diagnostic.png', 'mobile.png'].map(name => resolve(output, name)) }; await writeFile(resolve(output, 'report.json'), JSON.stringify(report, null, 2)); console.log(JSON.stringify(report))
 } finally { await browser.close(); server.close() }

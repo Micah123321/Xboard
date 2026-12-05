@@ -5,7 +5,12 @@ export interface Discovery { enrollment_status?: EnrollmentStatus | null; auto_e
 export interface DiscoveryFilters { node_id?: number; machine_id?: number; page_size?: number }
 export interface OverviewRow { installation_id: string; installation: Installation | null; discoveries: Discovery[]; nodes: { id: number; name: string; machine_id: number | null }[]; scope_mismatch_node_ids: number[]; last_seen_at: string | null }
 export interface OverviewFilters { node_id?: number; machine_id?: number; capability_status?: string }
-export interface Settings { enabled: boolean; max_concurrency: number; revision: number }
+export interface SchedulerBlocker {
+ batch_id: string; release_version: string; state: 'running' | 'paused' | 'canceling'; manual: boolean;
+ queued: number; active: number; uncertain: number; reason: 'batch_running' | 'batch_paused' | 'batch_canceling' | 'task_uncertain'
+}
+export interface SettingsInput { enabled: boolean; max_concurrency: number; revision: number }
+export interface Settings extends SettingsInput { scheduler?: { state: 'disabled' | 'blocked' | 'ready'; blockers: SchedulerBlocker[] } }
 export interface Policy { enabled: boolean; target_release_id: string | null; revision: number; follow_latest?: boolean }
 export interface BulkPolicyInput { enabled: boolean; installations: { id: string; revision: number }[] }
 export interface BulkPolicyResult { items: { id: string; policy: Policy }[]; updated_count: number; global_enabled: boolean }

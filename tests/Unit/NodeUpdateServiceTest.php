@@ -427,7 +427,7 @@ class NodeUpdateServiceTest extends TestCase
         self::assertFalse($this->service->find('installations', $installation['id'])->policy_enabled);
     }
 
-    public function testFollowLatestQueuesWithoutManualBatchAndPreservesInflightTarget(): void
+    public function testFollowLatestQueuesWithoutManualBatchAndSupersedesUnclaimedTarget(): void
     {
         $installation = $this->enrollment(); $release = $this->release();
         $this->service->poll($installation['token'], $this->report($installation));
@@ -440,11 +440,215 @@ class NodeUpdateServiceTest extends TestCase
         self::assertSame(1, $this->service->q('tasks')->count());
         $newer = $this->release('v1.2.4');
         $again = $this->service->poll($installation['token'], $this->report($installation));
-        self::assertSame($release['id'], $again['candidate']['release_id']);
-        self::assertSame(1, $this->service->q('tasks')->count());
-        $this->admin('batches/'.$this->service->q('batches')->first()->id.'/cancel');
+        self::assertSame($newer['id'], $again['candidate']['release_id']);
+        self::assertSame(2, $this->service->q('tasks')->count());
+        self::assertSame('release_superseded', $this->service->find('tasks', $poll['candidate']['task_id'])->code);
         $next = $this->service->poll($installation['token'], $this->report($installation));
-        self::assertSame($newer['id'], $next['candidate']['release_id']);
+        self::assertSame($again['candidate'], $next['candidate']);
+    }
+
+    private function automaticRollout(int $count = 2): array
+    {
+        $release = $this->release(); $installations = [];
+        for ($n = 1; $n <= $count; $n++) {
+            $i = $this->enrollment($n);
+            $this->service->poll($i['token'], $this->report($i));
+            $this->admin('installations/'.$i['id'].'/policy', ['enabled'=>true,'follow_latest'=>true,'target_release_id'=>null,'revision'=>1], 'PATCH');
+            $installations[] = $i;
+        }
+        $this->admin('settings', ['enabled'=>true,'max_concurrency'=>5,'revision'=>1], 'PATCH');
+        $this->service->maintain();
+        $batch = $this->service->q('batches')->first(); $tasks = [];
+        foreach ($installations as $i) $tasks[] = $this->service->q('tasks')->where('installation_id', $i['id'])->first()->id;
+        return [$installations, $release, $batch, $tasks];
+    }
+
+    private function claimAutomatic(array $installation, string $task): array
+    {
+        return $this->service->claim($installation['token'], $task, ['installation_id'=>$installation['id'],
+            'claim_id'=>(string) Str::uuid(), 'policy_revision'=>$this->service->find('tasks', $task)->policy_revision]);
+    }
+
+    public function testPausedAutomaticBatchIsSupersededAfterNewRelease(): void
+    {
+        [$ii, $old, $batch, $tasks] = $this->automaticRollout();
+        $attempt = $this->claimAutomatic($ii[0], $tasks[0]);
+        $this->send($ii[0], $tasks[0], $attempt, 1, 'failed', 'download_failed');
+        self::assertSame('paused', $batch->fresh()->state);
+        $this->service->maintain();
+        self::assertSame(2, $this->service->q('tasks')->count());
+        $new = $this->release('v1.2.4');
+        $this->service->maintain();
+        self::assertSame('completed', $batch->fresh()->state);
+        self::assertNotNull($batch->fresh()->finished_at);
+        self::assertSame('failed', $this->service->find('tasks', $tasks[0])->state);
+        self::assertSame('release_superseded', $this->service->find('tasks', $tasks[1])->code);
+        foreach ($ii as $i) {
+            $poll = $this->service->poll($i['token'], $this->report($i));
+            self::assertSame($new['id'], $poll['candidate']['release_id']);
+        }
+        $this->service->maintain();
+        self::assertSame(4, $this->service->q('tasks')->count());
+        $events = $this->service->q('events')->where('task_id', $tasks[1])->get()->pluck('payload');
+        self::assertSame('release_superseded', $events->last()['code']);
+        self::assertSame('Superseded by v1.2.4', $events->last()['message']);
+        $this->error('task_claimed', fn() => $this->claimAutomatic($ii[1], $tasks[1]));
+    }
+
+    public function testSupersessionDoesNotCancelClaimedOrDownloadingAttempts(): void
+    {
+        [$ii, $old, $batch, $tasks] = $this->automaticRollout(4);
+        $attempts = [];
+        for ($n = 0; $n < 3; $n++) $attempts[$n] = $this->claimAutomatic($ii[$n], $tasks[$n]);
+        $this->send($ii[1], $tasks[1], $attempts[1], 1, 'downloading');
+        $this->send($ii[2], $tasks[2], $attempts[2], 1, 'downloading');
+        $this->send($ii[2], $tasks[2], $attempts[2], 2, 'verifying_artifacts');
+        $this->release('v1.2.4');
+        $this->service->maintain();
+        foreach (['claimed','downloading','verifying_artifacts'] as $n => $state) {
+            $task = $this->service->find('tasks', $tasks[$n]);
+            self::assertSame($state, $task->state);
+            self::assertFalse($task->cancel_requested);
+            self::assertSame($old['id'], $this->service->find('installations', $ii[$n]['id'])->target_release_id);
+        }
+        self::assertSame('release_superseded', $this->service->find('tasks', $tasks[3])->code);
+        $this->send($ii[2], $tasks[2], $attempts[2], 3, 'installing');
+        self::assertSame('installing', $this->service->find('tasks', $tasks[2])->state);
+        self::assertSame(1, $this->service->q('batches')->count());
+    }
+
+    public function testSupersessionPreservesInflightAttemptAndUncertainCapacity(): void
+    {
+        [$ii, $old, $batch, $tasks] = $this->automaticRollout();
+        $attempt = $this->claimAutomatic($ii[0], $tasks[0]);
+        $this->installing($ii[0], $tasks[0], $attempt);
+        $revision = $this->service->find('installations', $ii[0]['id'])->policy_revision;
+        $lease = $this->service->find('attempts', $attempt['attempt_id'])->getAttributes();
+        $new = $this->release('v1.2.4');
+        $this->service->maintain();
+        self::assertSame('installing', $this->service->find('tasks', $tasks[0])->state);
+        self::assertSame($lease, $this->service->find('attempts', $attempt['attempt_id'])->getAttributes());
+        self::assertSame('release_superseded', $this->service->find('tasks', $tasks[1])->code);
+        self::assertSame(1, $this->service->q('batches')->count());
+        Carbon::setTestNow(now()->addSeconds(121));
+        $this->service->maintain();
+        self::assertSame('uncertain', $this->service->find('tasks', $tasks[0])->state);
+        $installation = $this->service->find('installations', $ii[0]['id']);
+        self::assertSame($revision, $installation->policy_revision);
+        self::assertSame($old['id'], $installation->target_release_id);
+        self::assertSame($tasks[0], $installation->active_task_id);
+        $status = $this->admin('settings', [], 'GET')['scheduler'];
+        self::assertSame('task_uncertain', $status['blockers'][0]['reason']);
+        self::assertSame(1, $status['blockers'][0]['uncertain']);
+        self::assertNull($this->service->poll($ii[1]['token'], $this->report($ii[1]))['candidate']);
+        $this->send($ii[0], $tasks[0], $attempt, 4, 'verifying');
+        $this->send($ii[0], $tasks[0], $attempt, 5, 'succeeded');
+        self::assertSame('completed', $batch->fresh()->state);
+        self::assertSame($new['id'], $this->service->poll($ii[1]['token'], $this->report($ii[1]))['candidate']['release_id']);
+    }
+
+    public function testSupersessionRequiresCompatibleNonRevokedNewerRelease(): void
+    {
+        [$ii, $old, $batch, $tasks] = $this->automaticRollout(1);
+        $this->admin('batches/'.$batch->id.'/pause');
+        $this->release('v1.2.4', ['arm64']);
+        $revoked = $this->release('v1.2.5');
+        $this->admin('releases/'.$revoked['id'].'/revoke');
+        $this->service->maintain();
+        self::assertSame('queued', $this->service->find('tasks', $tasks[0])->state);
+        self::assertSame('paused', $batch->fresh()->state);
+        $new = $this->release('v1.2.6');
+        $poll = $this->service->poll($ii[0]['token'], $this->report($ii[0]));
+        self::assertSame($new['id'], $poll['candidate']['release_id']);
+    }
+
+    public function testRevokingNewReleaseAllowsUnattemptedSupersededReleaseAgain(): void
+    {
+        [$ii, $old, $batch, $tasks] = $this->automaticRollout(1);
+        $this->admin('batches/'.$batch->id.'/pause');
+        $new = $this->release('v1.2.4');
+        $this->service->maintain();
+        self::assertSame('release_superseded', $this->service->find('tasks', $tasks[0])->code);
+        $this->admin('releases/'.$new['id'].'/revoke');
+        $poll = $this->service->poll($ii[0]['token'], $this->report($ii[0]));
+        self::assertSame($old['id'], $poll['candidate']['release_id']);
+        self::assertSame(3, $this->service->q('tasks')->count());
+        $this->service->maintain();
+        self::assertSame(3, $this->service->q('tasks')->count());
+    }
+
+    public function testMaintenanceClosesOldQueueWhenNodeAlreadyRunsNewRelease(): void
+    {
+        [$ii, $old, $batch, $tasks] = $this->automaticRollout(1);
+        $this->admin('batches/'.$batch->id.'/pause');
+        $new = $this->release('v1.2.4');
+        $report = $this->report($ii[0], ['versions'=>['mi_node'=>'v1.2.4','xbctl'=>'v1.2.4'],
+            'installed_sha256'=>['mi_node'=>str_repeat('a',64),'xbctl'=>str_repeat('b',64)]]);
+        self::assertNull($this->service->poll($ii[0]['token'], $report)['candidate']);
+        $this->service->maintain();
+        self::assertSame('release_superseded', $this->service->find('tasks', $tasks[0])->code);
+        self::assertSame('completed', $batch->fresh()->state);
+        self::assertSame(1, $this->service->q('tasks')->count());
+        self::assertSame(['state'=>'ready','blockers'=>[]], $this->admin('settings', [], 'GET')['scheduler']);
+    }
+
+    public function testClaimBeforeSupersessionCommitsKeepsItsRelease(): void
+    {
+        [$ii, $old, $batch, $tasks] = $this->automaticRollout(1);
+        $this->release('v1.2.4');
+        $attempt = $this->claimAutomatic($ii[0], $tasks[0]);
+        $this->service->maintain();
+        self::assertSame($old['id'], $attempt['release']['id']);
+        self::assertSame('claimed', $this->service->find('tasks', $tasks[0])->state);
+        self::assertSame(1, $this->service->q('tasks')->count());
+    }
+
+    public function testSupersessionPreservesAdministratorFixedBatch(): void
+    {
+        [$ii, $old, $batch, $tasks] = $this->prepare();
+        // Even a follow-latest installation must retain an explicitly created batch.
+        $this->service->find('installations', $ii[0]['id'])->forceFill(['follow_latest'=>true])->save();
+        $this->admin('batches/'.$batch['id'].'/pause');
+        $this->release('v1.2.4');
+        $this->service->maintain();
+        self::assertSame('queued', $this->service->find('tasks', $tasks[0])->state);
+        self::assertSame('paused', $this->service->find('batches', $batch['id'])->state);
+        self::assertTrue($this->admin('settings', [], 'GET')['scheduler']['blockers'][0]['manual']);
+    }
+
+    public function testSupersessionDoesNotRestartDisabledOrFixedPolicies(): void
+    {
+        [$ii, $old, $batch, $tasks] = $this->automaticRollout();
+        $this->admin('batches/'.$batch->id.'/pause');
+        $this->service->find('installations', $ii[0]['id'])->forceFill(['follow_latest'=>false])->save();
+        $this->admin('installations/'.$ii[1]['id'].'/policy', ['enabled'=>false,'follow_latest'=>false,
+            'target_release_id'=>$old['id'],'revision'=>3], 'PATCH');
+        $this->release('v1.2.4');
+        $this->service->maintain();
+        self::assertSame('queued', $this->service->find('tasks', $tasks[0])->state);
+        self::assertSame('policy_disabled', $this->service->find('tasks', $tasks[1])->code);
+        self::assertSame(1, $this->service->q('batches')->count());
+        $this->admin('settings', ['enabled'=>false,'max_concurrency'=>5,'revision'=>2], 'PATCH');
+        $this->service->maintain();
+        self::assertSame('disabled', $this->admin('settings', [], 'GET')['scheduler']['state']);
+        self::assertSame(1, $this->service->q('batches')->count());
+    }
+
+    public function testSchedulerStatusIsReadOnlyAndIndependentOfBatchPagination(): void
+    {
+        [$ii, $old, $batch, $tasks] = $this->automaticRollout(1);
+        $this->admin('batches/'.$batch->id.'/pause');
+        $this->release('v1.2.4');
+        $queries = $this->queriesDuring(function () use ($batch) {
+            $status = $this->admin('settings', [], 'GET')['scheduler'];
+            self::assertSame('blocked', $status['state']);
+            self::assertSame([['batch_id'=>$batch->id,'release_version'=>'v1.2.3','state'=>'paused',
+                'manual'=>false,'queued'=>1,'active'=>0,'uncertain'=>0,'reason'=>'batch_paused']], $status['blockers']);
+        });
+        foreach ($queries as $query) self::assertDoesNotMatchRegularExpression('/^\s*(insert|update|delete|replace)/i', $query['query']);
+        self::assertSame('queued', $this->service->find('tasks', $tasks[0])->state);
+        $this->admin('batches/'.$batch->id.'/cancel');
+        self::assertSame(['state'=>'ready','blockers'=>[]], $this->admin('settings', [], 'GET')['scheduler']);
     }
 
     public function testFollowLatestDoesNotRetryFailedBuildOrDowngrade(): void
@@ -1128,7 +1332,7 @@ class NodeUpdateServiceTest extends TestCase
 
     public function testDefaultsEnrollmentReplayAndCredentialSecrecy(): void
     {
-        self::assertSame(['enabled'=>false,'max_concurrency'=>5,'revision'=>1],$this->admin('settings',[],'GET'));
+        self::assertSame(['enabled'=>false,'max_concurrency'=>5,'revision'=>1,'scheduler'=>['state'=>'disabled','blockers'=>[]]],$this->admin('settings',[],'GET'));
         $i=$this->enrollment(); $first=$this->service->enroll($i['request']);
         Carbon::setTestNow(now()->addMinutes(20));
         self::assertSame($first,$this->service->enroll($i['request']));

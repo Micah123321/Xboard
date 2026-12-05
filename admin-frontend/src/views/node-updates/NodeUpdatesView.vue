@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { updates, UpdateError, createIdempotencyKeys } from '@/api/nodeUpdates'
-import type { Settings, Release, ReleaseSource, Installation, Policy, BulkPolicyInput, Batch, BatchInput, Task, TaskState, UpdateEvent, Page, Preview, Enrollment, Coverage, Scope, Discovery, OverviewRow, OverviewFilters } from '@/types/nodeUpdates'
+import type { Settings, SettingsInput, Release, ReleaseSource, Installation, Policy, BulkPolicyInput, Batch, BatchInput, Task, TaskState, UpdateEvent, Page, Preview, Enrollment, Coverage, Scope, Discovery, OverviewRow, OverviewFilters } from '@/types/nodeUpdates'
 import { batchMetrics, batchResultLabel, taskLabels, reasonLabel, discoveryVersionLabel, enrollmentStatusLabel, positiveIds } from './model'
 import UpdatePager from './UpdatePager.vue'
 
@@ -12,7 +12,9 @@ const loading = ref(false)
 const busy = ref(false)
 const error = ref('')
 const settings = ref<Settings>()
-const settingsDraft = ref<Settings>()
+const settingsDraft = ref<SettingsInput>()
+const settingsRead = ref<'pending' | 'loaded' | 'failed'>('pending')
+const scheduler = computed(() => settingsRead.value === 'loaded' ? settings.value?.scheduler : undefined)
 const settingsDialog = ref(false)
 const releases = ref(emptyPage<Release>())
 const overview = ref(emptyPage<OverviewRow>())
@@ -33,6 +35,7 @@ const pageSelectable = computed(() => installations.value.items.filter(policySel
 const pageAllSelected = computed(() => pageSelectable.value.length > 0 && pageSelectable.value.every(item => selected.value.includes(item.id)))
 const pagePartlySelected = computed(() => pageSelectable.value.some(item => selected.value.includes(item.id)) && !pageAllSelected.value)
 const canBulkEnable = computed(() => selected.value.length > 0 && selected.value.length <= 1000 && selected.value.every(id => { const item = selectedInstallations.value[id]; return item && selectable(item) }))
+const batchId = ref<string>()
 const batch = ref<Batch>()
 // The API exposes paged rows, not standalone task or installation state.
 const loadedTaskState = ref<TaskState | ''>()
@@ -119,9 +122,12 @@ async function refresh(force = false) {
     : '安装总览刷新失败，已有数据保留，稍后自动重试。'
   })
  }
- if (Date.now() >= freshUntil.settings) load(updates.settings(signal), data => {
-  settings.value = data; freshUntil.settings = Date.now() + metadataTTL
- })
+ if (Date.now() >= freshUntil.settings) {
+  settingsRead.value = 'pending'
+  load(updates.settings(signal), data => {
+   settings.value = data; settingsRead.value = 'loaded'; freshUntil.settings = Date.now() + metadataTTL
+  }, failure => { settingsRead.value = 'failed'; throw failure })
+ }
  if (Date.now() >= freshUntil.source) load(updates.releaseSource(signal), data => {
   releaseSource.value = data; releaseSourceError.value = ''; freshUntil.source = Date.now() + metadataTTL
  }, () => { releaseSourceError.value = '版本检测暂未就绪，已有节点信息保留；稍后自动重试。' })
@@ -130,8 +136,8 @@ async function refresh(force = false) {
   load(updates.releases(pages.releases, signal), result => { releases.value = result; freshUntil.releases = Date.now() + metadataTTL })
  }
  if (tab.value === 'batches') load(updates.batches(pages.batches, signal), result => { batches.value = result })
- if (batchOpen.value && batch.value) {
-  const id = batch.value.id
+ if (batchOpen.value && batchId.value) {
+  const id = batchId.value
   load(updates.batch(id, signal), result => { batch.value = result })
   const state = taskState.value || ''
   load(updates.tasks(id, pages.tasks, state || undefined, signal), result => {
@@ -161,7 +167,7 @@ async function mutate<T>(operation: string, payload: unknown, action: (key: stri
   const data = await action(keys.get(operation, payload))
   keys.clear(operation, payload)
   if (!disposed) {
-   if (operation === 'settings') freshUntil.settings = 0
+   freshUntil.settings = 0
    if (operation === 'syncReleases' || operation.startsWith('revokeRelease:')) freshUntil.source = freshUntil.releases = 0
    done?.(data); ElMessage.success('操作成功'); await refresh()
   }
@@ -169,7 +175,11 @@ async function mutate<T>(operation: string, payload: unknown, action: (key: stri
   if (disposed) return
   if (failure instanceof UpdateError && failure.code === 'revision_conflict') {
    try {
-    if (operation === 'settings') { const latest = await updates.settings(); settings.value = latest; settingsDraft.value = { ...latest } }
+    if (operation === 'settings') {
+     await refresh(true)
+     if (settingsRead.value !== 'loaded' || !settings.value) throw new Error('settings unavailable')
+     settingsDraft.value = editableSettings(settings.value)
+    }
     else { policyOpen.value = false; await refresh() }
    } catch { error.value = '配置冲突后刷新失败，请重新加载后再保存'; ElMessage.error(error.value); return }
   }
@@ -179,9 +189,14 @@ async function mutate<T>(operation: string, payload: unknown, action: (key: stri
 async function confirmAction(message: string, action: () => Promise<unknown>) {
  try { await ElMessageBox.confirm(message, '确认节点更新操作', { type: 'warning', confirmButtonText: '确认', cancelButtonText: '取消' }); await action() } catch (failure) { report(failure) }
 }
+function editableSettings({ enabled, max_concurrency, revision }: Settings): SettingsInput { return { enabled, max_concurrency, revision } }
+function editSettings() {
+ if (!settings.value) return
+ settingsDraft.value = editableSettings(settings.value); settingsDialog.value = true
+}
 function saveSettings() {
  if (!settingsDraft.value) return
- const data = { ...settingsDraft.value }
+ const data = editableSettings(settingsDraft.value)
  void mutate('settings', data, key => updates.saveSettings(data, key), () => { settingsDialog.value = false })
 }
 function checkReleases() { void mutate('syncReleases', {}, key => updates.syncReleases(key), result => { releaseSource.value = result }) }
@@ -302,13 +317,13 @@ function createBatch() {
  const data = frozenPlan.value
  void mutate('createBatch', data, key => updates.createBatch(data, key), result => { previewOpen.value = false; selected.value = []; selectedInstallations.value = {}; pendingBulkPolicy.value = undefined; bulkMessage.value = ''; showCreatedBatch(result) })
 }
-function selectBatch(item: Batch) {
- batch.value = item; batchOpen.value = true; pages.tasks = 1; taskState.value = ''; tasks.value = emptyPage()
+function selectBatch(id: string, item?: Batch) {
+ batchId.value = id; batch.value = item; batchOpen.value = true; pages.tasks = 1; taskState.value = ''; tasks.value = emptyPage()
  taskOpen.value = false; resolveOpen.value = false
 }
 // mutate() owns the refresh after successful navigation; direct UI actions refresh themselves.
-function showCreatedBatch(item: Batch) { tab.value = 'batches'; selectBatch(item) }
-function openBatch(item: Batch) { selectBatch(item); void refresh() }
+function showCreatedBatch(item: Batch) { tab.value = 'batches'; selectBatch(item.id, item) }
+function openBatch(id: string, item?: Batch) { selectBatch(id, item); void refresh() }
 function openTask(item: Task) { taskId.value = item.id; taskOpen.value = true; pages.events = 1; events.value = emptyPage(); void refresh() }
 function batchAction(item: Batch, action: 'pause' | 'resume' | 'cancel') {
  const labels = { pause: '暂停后保留排队任务；已领取但未安装的任务会取消。', resume: '恢复批次；有结果不确定的任务时需先人工核验。', cancel: '取消排队任务并阻止尚未开始的安装；已经安装中的事务继续验证或回滚，不会被强杀。' }
@@ -342,7 +357,24 @@ onBeforeUnmount(() => { disposed = true; stopRefresh(); ticket.value = undefined
   <el-alert title="更新会重启同一安装的全部绑定，包括其他面板的绑定。Docker 请更新镜像；OpenRC 请手工更新。" type="warning" show-icon :closable="false" />
   <el-alert v-if="error" :title="error" type="error" :closable="false" />
   <el-card shadow="never"><div class="toolbar"><div><h3>当前最新版：{{ releaseSource?.latest?.version ?? '等待自动构建' }}</h3><p>最近检查：{{ releaseSource?.checked_at ?? '尚未检查' }}。版本、下载地址和校验信息由构建流程自动生成。</p></div><el-button type="primary" :loading="busy" @click="checkReleases">检查新版本</el-button></div><el-alert v-if="releaseSourceError" :title="releaseSourceError" type="info" :closable="false" /><el-alert v-if="releaseSource?.error" :title="reasonLabel(releaseSource.error)" type="warning" :closable="false" /><p v-if="!releaseSource?.latest">等待代码推送后的首次自动发布；也可点击检查新版本同步构建结果。</p><details><summary>版本来源</summary><p>{{ releaseSource?.url }}</p></details></el-card>
-  <el-card shadow="never"><div class="toolbar"><span>全局自动更新：<el-tag :type="settings?.enabled ? 'success' : 'info'">{{ settings ? (settings.enabled ? '已启用' : '已关闭') : '尚未读取' }}</el-tag> 并发上限 {{ settings?.max_concurrency ?? '—' }} / 修订 {{ settings?.revision ?? '—' }}</span><el-button :disabled="!settings || busy" @click="settingsDraft = settings && { ...settings }; settingsDialog = true">修改全局设置</el-button></div><p>开启全局和安装的自动更新后，节点会自动跟随最新版。单次安装最新版可直接操作；关闭自动更新后已开始的安装继续完成。</p></el-card>
+  <el-card shadow="never" class="global-settings">
+   <div class="toolbar"><div class="settings-summary"><h3>全局自动更新</h3><el-tag :type="settings?.enabled ? 'success' : 'info'">{{ settings ? (settings.enabled ? '已启用' : '已关闭') : '尚未读取' }}</el-tag><span>并发上限 {{ settings?.max_concurrency ?? '—' }} · 修订 {{ settings?.revision ?? '—' }}</span></div><el-button :disabled="settingsRead !== 'loaded' || busy" @click="editSettings">修改全局设置</el-button></div>
+   <section class="scheduler" aria-label="自动更新调度">
+    <div class="scheduler-heading"><strong>调度状态</strong><el-tag :type="scheduler?.state === 'blocked' ? 'warning' : scheduler?.state === 'ready' ? 'success' : 'info'">{{ scheduler?.state === 'blocked' ? '调度受阻' : scheduler?.state === 'ready' ? '调度就绪' : scheduler?.state === 'disabled' ? '调度已关闭' : settingsRead === 'pending' ? '正在读取' : '状态未知' }}</el-tag></div>
+    <p v-if="scheduler?.state === 'blocked'">以下批次尚未结束，新的自动更新批次需等待。</p>
+    <p v-else-if="scheduler?.state === 'ready'">当前没有阻塞批次。符合策略的安装将在后续调度时检查更新。</p>
+    <p v-else-if="scheduler?.state === 'disabled'">全局自动更新已关闭；已开始的安装会继续完成。</p>
+    <p v-else-if="settingsRead === 'failed'">调度状态读取失败，请刷新重试。</p>
+    <p v-else-if="settingsRead === 'loaded'">服务端未返回调度状态。全局和安装均开启自动更新后，节点可按策略跟随最新版。</p>
+    <ul v-if="scheduler?.state === 'blocked' && scheduler.blockers.length" class="blockers">
+     <li v-for="item in scheduler.blockers" :key="item.batch_id">
+      <div class="blocker-info"><strong>{{ item.release_version }}</strong><span>{{ item.manual ? '手动批次' : '自动批次' }} · {{ reasonLabel(item.reason) }}</span></div>
+      <div class="blocker-counts"><span>排队 {{ item.queued }}</span><span>执行中 {{ item.active }}</span><span>待核验 {{ item.uncertain }}</span></div>
+      <el-button link type="primary" :aria-label="item.release_version + ' 批次任务详情'" @click="openBatch(item.batch_id)">任务详情</el-button>
+     </li>
+    </ul>
+   </section>
+  </el-card>
   <el-tabs :model-value="tab" @update:model-value="changeTab">
    <el-tab-pane label="节点与更新" name="installations">
     <div class="toolbar"><el-select v-model="filters.kind" aria-label="筛选范围"><el-option label="机器 ID" value="machine_id" /><el-option label="节点 ID" value="node_id" /></el-select><el-input v-model="filters.id" placeholder="可选 ID" /><el-select v-model="filters.capability_status" placeholder="能力状态" clearable><el-option label="支持" value="supported" /><el-option label="不支持" value="unsupported" /></el-select><el-button @click="applyFilters">查询</el-button></div>
@@ -375,7 +407,7 @@ onBeforeUnmount(() => { disposed = true; stopRefresh(); ticket.value = undefined
      <el-table-column label="目标版本 / 时间" min-width="260"><template #default="{ row }"><strong>{{ row.release_version ?? releases.items.find(item => item.id === row.release_id)?.version ?? '版本信息待同步' }}</strong><p>{{ row.manual ? '单次在线更新' : '自动更新批次' }}</p><small>创建：{{ row.created_at }}</small><small>结束：{{ row.finished_at ?? '尚未结束' }}</small><details><summary>批次与发行 ID</summary><code>{{ row.id }}</code><p>{{ row.release_id }}</p></details></template></el-table-column>
      <el-table-column label="更新对象" min-width="250"><template #default="{ row }"><strong>{{ row.installation_count ?? batchMetrics(row as Batch).total }} 个安装</strong><div v-for="target in row.targets ?? []" :key="target.id"><p>{{ target.scope.kind === 'machine' ? '机器 ' + target.scope.machine_id : '节点 ' + target.scope.node_ids.join(', ') }}</p><small v-for="node in target.nodes" :key="node.id">{{ node.name }}（节点 {{ node.id }}）</small><small v-if="target.node_count > target.nodes.length">另有 {{ target.node_count - target.nodes.length }} 个绑定节点</small></div><small v-if="(row.installation_count ?? batchMetrics(row as Batch).total) > (row.targets?.length ?? 0)">其余对象在任务详情中查看</small></template></el-table-column>
      <el-table-column label="完成进度" min-width="170"><template #default="{ row }"><el-progress :percentage="batchMetrics(row as Batch).percent" :status="batchMetrics(row as Batch).failed ? 'exception' : batchMetrics(row as Batch).finished === batchMetrics(row as Batch).total && batchMetrics(row as Batch).total > 0 && row.counts.canceled === 0 ? 'success' : undefined" /><p>已结束 {{ batchMetrics(row as Batch).finished }} / {{ batchMetrics(row as Batch).total }}</p></template></el-table-column>
-     <el-table-column label="状态 / 结果" min-width="260"><template #default="{ row }"><strong>{{ batchResultLabel(row as Batch) }}</strong><div class="batch-results"><el-tag type="success">成功 {{ row.counts.succeeded }}</el-tag><el-tag>排队 {{ row.counts.queued }}</el-tag><el-tag>执行中 {{ batchMetrics(row as Batch).active }}</el-tag><el-tag :type="batchMetrics(row as Batch).failed ? 'danger' : 'info'">失败 {{ batchMetrics(row as Batch).failed }}</el-tag><el-tag type="info">取消 {{ row.counts.canceled }}</el-tag><el-tag type="info">已是目标版本 {{ row.counts.skipped }}</el-tag><el-tag :type="row.counts.uncertain ? 'warning' : 'info'">待核验 {{ row.counts.uncertain }}</el-tag></div></template></el-table-column><el-table-column label="操作" width="245"><template #default="{ row }"><el-button link @click="openBatch(row as Batch)">任务详情</el-button><el-button v-if="row.state === 'running'" link :disabled="busy" @click="batchAction(row as Batch, 'pause')">暂停</el-button><el-button v-if="row.state === 'paused'" link :disabled="busy || row.counts.uncertain > 0" @click="batchAction(row as Batch, 'resume')">恢复</el-button><el-button v-if="['running', 'paused'].includes(row.state)" link type="danger" :disabled="busy" @click="batchAction(row as Batch, 'cancel')">取消</el-button></template></el-table-column></el-table><UpdatePager :page="pages.batches" :total="batches.total" @change="pageChange('batches', $event)" /></el-tab-pane>
+     <el-table-column label="状态 / 结果" min-width="260"><template #default="{ row }"><strong>{{ batchResultLabel(row as Batch) }}</strong><div class="batch-results"><el-tag type="success">成功 {{ row.counts.succeeded }}</el-tag><el-tag>排队 {{ row.counts.queued }}</el-tag><el-tag>执行中 {{ batchMetrics(row as Batch).active }}</el-tag><el-tag :type="batchMetrics(row as Batch).failed ? 'danger' : 'info'">失败 {{ batchMetrics(row as Batch).failed }}</el-tag><el-tag type="info">取消 {{ row.counts.canceled }}</el-tag><el-tag type="info">已是目标版本 {{ row.counts.skipped }}</el-tag><el-tag :type="row.counts.uncertain ? 'warning' : 'info'">待核验 {{ row.counts.uncertain }}</el-tag></div></template></el-table-column><el-table-column label="操作" width="245"><template #default="{ row }"><el-button link @click="openBatch(row.id, row as Batch)">任务详情</el-button><el-button v-if="row.state === 'running'" link :disabled="busy" @click="batchAction(row as Batch, 'pause')">暂停</el-button><el-button v-if="row.state === 'paused'" link :disabled="busy || row.counts.uncertain > 0" @click="batchAction(row as Batch, 'resume')">恢复</el-button><el-button v-if="['running', 'paused'].includes(row.state)" link type="danger" :disabled="busy" @click="batchAction(row as Batch, 'cancel')">取消</el-button></template></el-table-column></el-table><UpdatePager :page="pages.batches" :total="batches.total" @change="pageChange('batches', $event)" /></el-tab-pane>
    <el-tab-pane label="托管覆盖查询" name="coverage"><el-form inline @submit.prevent="checkCoverage"><el-form-item label="查询范围"><el-select v-model="coverageKind"><el-option value="node_id" label="节点 ID" /><el-option value="machine_id" label="机器 ID" /></el-select></el-form-item><el-form-item label="ID"><el-input v-model="coverageId" /></el-form-item><el-button native-type="submit" :loading="busy">查询登记覆盖</el-button></el-form><template v-if="coverage"><el-alert :title="coverage.status === 'bootstrap_required' ? '尚未登记托管；远程升级需单独启用更新 agent' : '已有托管登记，请在受管安装实例中核对能力与策略'" :type="coverage.status === 'bootstrap_required' ? 'warning' : 'success'" :closable="false" /><p>自动发现与托管登记独立：升级后业务上报即可在安装实例页显示，无需登记票据；登记票据用于单独启用托管，自动发现不授予远程升级权限。</p><p v-for="id in coverage.installation_ids" :key="id">安装：{{ id }}</p></template></el-tab-pane>
   </el-tabs>
   <el-dialog v-model="onlineOpen" :title="(onlineRow && !onlineInstallation ? '接入诊断' : '在线更新') + ' · ' + (onlineRow?.nodes.map(node => node.name).join(' / ') || onlineId)" width="min(680px, 95vw)" destroy-on-close>
@@ -410,11 +442,11 @@ onBeforeUnmount(() => { disposed = true; stopRefresh(); ticket.value = undefined
     <el-button v-if="onlineNode" :disabled="busy" @click="refresh()">重新检查</el-button>
    </template>
   </el-dialog>
-  <el-dialog v-model="settingsDialog" title="全局更新设置" width="480px"><el-form v-if="settingsDraft" label-position="top" :disabled="busy"><el-form-item label="启用自动更新"><el-switch v-model="settingsDraft.enabled" /></el-form-item><el-form-item label="最大并发"><el-input-number v-model="settingsDraft.max_concurrency" :min="1" :max="100" :precision="0" /></el-form-item><el-button type="primary" :loading="busy" @click="saveSettings">保存修订 {{ settingsDraft.revision }}</el-button></el-form></el-dialog>
+  <el-dialog v-model="settingsDialog" title="全局更新设置" width="min(480px, 95vw)"><el-form v-if="settingsDraft" label-position="top" :disabled="busy"><el-form-item label="启用自动更新"><el-switch v-model="settingsDraft.enabled" /></el-form-item><el-form-item label="最大并发"><el-input-number v-model="settingsDraft.max_concurrency" :min="1" :max="100" :precision="0" /></el-form-item><el-button type="primary" :loading="busy" @click="saveSettings">保存修订 {{ settingsDraft.revision }}</el-button></el-form></el-dialog>
   <el-dialog v-model="policyOpen" title="安装更新策略" width="min(620px, 95vw)"><template v-if="policyDraft && policyInstallation"><p>{{ policyInstallation.id }}</p><el-alert title="同安装全部绑定（含其他面板）都会重启。固定目标适用于高级批次；跟随最新版会自动创建更新任务。" type="warning" :closable="false" /><el-form :disabled="busy" label-position="top"><el-form-item label="启用策略"><el-switch v-model="policyDraft.enabled" :disabled="!selectable(policyInstallation)" /></el-form-item><el-form-item label="自动跟随最新版"><el-switch v-model="policyDraft.follow_latest" /></el-form-item><el-form-item v-if="!policyDraft.follow_latest" label="固定目标发行"><el-select v-model="policyDraft.target_release_id" clearable @clear="policyDraft.target_release_id = null"><el-option v-for="release in activeReleases" :key="release.id" :label="release.version" :value="release.id" /></el-select><p>当前目标 ID：{{ policyDraft.target_release_id ?? '未设置' }}</p></el-form-item><UpdatePager :page="pages.releases" :total="releases.total" @change="pageChange('releases', $event)" /><el-button type="primary" :loading="busy" @click="savePolicy">保存修订 {{ policyDraft.revision }}</el-button></el-form></template></el-dialog>
   <el-dialog v-model="ticketOpen" title="一次性登记票据" width="min(650px, 95vw)" :close-on-click-modal="false" :before-close="done => { if (!busy) done() }"><el-alert title="有效期 900 秒。秘密仅在本弹窗展示，关闭即清除；下载后在节点以 0600 权限保存，勿放入命令行或日志。" type="warning" :closable="false" /><template v-if="ticket"><p>票据 ID：{{ ticket.enrollment_id }}</p><p>有效至：{{ ticket.expires_at }}</p><el-input :model-value="ticket.enrollment_secret" readonly type="textarea" aria-label="登记票据秘密" /><el-input v-model="ticketInstanceId" placeholder="本机绑定实例 ID（xbctl list 中的 ID）" aria-label="本机绑定实例 ID" maxlength="255" /><el-button :disabled="!ticketInstanceId.trim()" @click="downloadTicket">下载票据 JSON</el-button><p>本机绑定实例 ID 用于从既有配置读取认证信息，与面板机器 ID、节点 ID 不同。仅写入下载文件，不作为后台权限依据。</p></template><el-form v-else label-position="top" :disabled="busy"><el-form-item label="登记范围"><el-radio-group v-model="ticketKind"><el-radio value="machine">单机器</el-radio><el-radio value="legacy">旧节点集合</el-radio></el-radio-group></el-form-item><el-form-item :label="ticketKind === 'machine' ? '机器 ID' : '节点 ID（逗号分隔）'"><el-input v-model="ticketIds" /></el-form-item><el-button type="primary" :loading="busy" @click="generateTicket">生成并显示一次</el-button></el-form></el-dialog>
   <el-dialog v-model="previewOpen" title="核对更新批次" width="min(760px, 95vw)"><template v-if="preview && frozenPlan"><el-alert title="同一安装的全部绑定，包括其他面板绑定，都会重启。" type="warning" :closable="false" /><p>发行 {{ frozenPlan.release_id }}；影响 {{ preview.affected_installation_count }} 个安装；合格 {{ preview.eligible_ids.length }} 个；批次并发 {{ frozenPlan.max_concurrency }}；新增失败 {{ frozenPlan.fail_pause_after }} 次暂停。</p><details><summary>合格安装 ID</summary><p v-for="id in preview.eligible_ids" :key="id">{{ id }}</p></details><el-table :data="preview.excluded"><el-table-column prop="installation_id" label="排除安装" /><el-table-column label="原因"><template #default="{ row }">{{ reasonLabel(row.code) }}</template></el-table-column></el-table><p v-if="preview.excluded.length">存在不合格安装，请关闭预览调整选择后重新预览；不会静默忽略。</p><el-checkbox v-model="acknowledged">已确认全部绑定重启影响</el-checkbox><el-button type="primary" :loading="busy" :disabled="!acknowledged || preview.excluded.length > 0 || preview.eligible_ids.length === 0" @click="createBatch">创建批次（服务端再次校验）</el-button></template></el-dialog>
-  <el-drawer v-model="batchOpen" title="批次与任务" size="90%"><template v-if="batch"><el-alert v-if="batch.counts.queued > 0" title="排队任务等待节点更新执行器轮询领取；自动更新开关设置成功不代表已开始安装。" type="info" :closable="false" /><p>目标版本：{{ batch.release_version ?? '版本信息待同步' }} / {{ batchResultLabel(batch) }}；共 {{ batchMetrics(batch).total }} 个安装；批次 ID：{{ batch.id }}</p><p>并发 {{ batch.max_concurrency }}；新增失败阈值 {{ batch.fail_pause_after }}；创建 {{ batch.created_at }}；结束 {{ batch.finished_at ?? '尚未结束' }}</p><div class="counts"><el-tag v-for="(count, state) in batch.counts" :key="state">{{ taskLabels[state] }}：{{ count }}</el-tag></div><el-select v-model="taskState" clearable placeholder="全部任务状态" @change="pages.tasks = 1; refresh()"><el-option v-for="(label, state) in taskLabels" :key="state" :label="label" :value="state" /></el-select><el-table :data="currentTasks"><el-table-column prop="id" label="任务 ID" min-width="240" /><el-table-column label="安装 / 节点" min-width="260"><template #default="{ row }"><code>{{ row.installation_id }}</code><p v-if="row.installation">{{ row.installation.scope.kind === 'machine' ? '机器 ' + row.installation.scope.machine_id : '节点 ' + row.installation.scope.node_ids.join(', ') }}</p><small v-for="node in row.installation?.nodes ?? []" :key="node.id">{{ node.name }}（节点 {{ node.id }}）</small><small v-if="row.installation">执行器：{{ row.installation.online ? '最近有上报' : '离线或尚未上报' }}；{{ row.installation.last_seen_at ?? '尚无报告时间' }}</small></template></el-table-column><el-table-column label="状态" min-width="200"><template #default="{ row }">{{ taskLabels[row.state as TaskState] }}<p>最后阶段：{{ row.last_phase ? taskLabels[row.last_phase as TaskState] : '—' }}</p></template></el-table-column><el-table-column label="原因" min-width="180"><template #default="{ row }">{{ reasonLabel(row.code) }}<p>{{ row.message }}</p></template></el-table-column><el-table-column label="操作" width="180"><template #default="{ row }"><el-button link @click="openTask(row as Task)">事件详情</el-button><el-button v-if="row.state === 'uncertain'" link type="danger" :disabled="busy" @click="openResolve(row as Task)">人工核验</el-button></template></el-table-column></el-table><UpdatePager :page="pages.tasks" :total="tasks.total" @change="pageChange('tasks', $event)" /></template></el-drawer>
+  <el-drawer v-model="batchOpen" title="批次与任务" size="90%"><div v-if="!batch"><p>{{ loading ? '正在读取批次与任务…' : '批次读取失败，请刷新重试。' }}</p><el-button :loading="loading" @click="refresh()">重新读取批次</el-button></div><template v-else><el-alert v-if="batch.counts.queued > 0" title="排队任务等待节点更新执行器轮询领取；自动更新开关设置成功不代表已开始安装。" type="info" :closable="false" /><p>目标版本：{{ batch.release_version ?? '版本信息待同步' }} / {{ batchResultLabel(batch) }}；共 {{ batchMetrics(batch).total }} 个安装；批次 ID：{{ batch.id }}</p><p>并发 {{ batch.max_concurrency }}；新增失败阈值 {{ batch.fail_pause_after }}；创建 {{ batch.created_at }}；结束 {{ batch.finished_at ?? '尚未结束' }}</p><div class="counts"><el-tag v-for="(count, state) in batch.counts" :key="state">{{ taskLabels[state] }}：{{ count }}</el-tag></div><el-select v-model="taskState" clearable placeholder="全部任务状态" @change="pages.tasks = 1; refresh()"><el-option v-for="(label, state) in taskLabels" :key="state" :label="label" :value="state" /></el-select><el-table :data="currentTasks"><el-table-column prop="id" label="任务 ID" min-width="240" /><el-table-column label="安装 / 节点" min-width="260"><template #default="{ row }"><code>{{ row.installation_id }}</code><p v-if="row.installation">{{ row.installation.scope.kind === 'machine' ? '机器 ' + row.installation.scope.machine_id : '节点 ' + row.installation.scope.node_ids.join(', ') }}</p><small v-for="node in row.installation?.nodes ?? []" :key="node.id">{{ node.name }}（节点 {{ node.id }}）</small><small v-if="row.installation">执行器：{{ row.installation.online ? '最近有上报' : '离线或尚未上报' }}；{{ row.installation.last_seen_at ?? '尚无报告时间' }}</small></template></el-table-column><el-table-column label="状态" min-width="200"><template #default="{ row }">{{ taskLabels[row.state as TaskState] }}<p>最后阶段：{{ row.last_phase ? taskLabels[row.last_phase as TaskState] : '—' }}</p></template></el-table-column><el-table-column label="原因" min-width="180"><template #default="{ row }">{{ reasonLabel(row.code) }}<p>{{ row.message }}</p></template></el-table-column><el-table-column label="操作" width="180"><template #default="{ row }"><el-button link @click="openTask(row as Task)">事件详情</el-button><el-button v-if="row.state === 'uncertain'" link type="danger" :disabled="busy" @click="openResolve(row as Task)">人工核验</el-button></template></el-table-column></el-table><UpdatePager :page="pages.tasks" :total="tasks.total" @change="pageChange('tasks', $event)" /></template></el-drawer>
   <el-drawer v-model="taskOpen" title="任务与事件详情" size="min(850px, 95vw)" append-to-body>
    <el-alert v-if="taskId && !task" :title="'任务 ' + taskId + ' 不在当前结果中或列表尚未刷新，以下仅显示该任务的事件。'" type="info" :closable="false" />
    <template v-if="task"><el-descriptions :column="1" border><el-descriptions-item label="任务">{{ task.id }}</el-descriptions-item><el-descriptions-item label="状态">{{ taskLabels[task.state] }}</el-descriptions-item><el-descriptions-item label="尝试 ID">{{ task.attempt_id ?? '未领取' }}</el-descriptions-item><el-descriptions-item label="租约到期">{{ task.lease_expires_at ?? '—' }}</el-descriptions-item><el-descriptions-item label="创建 / 结束">{{ task.created_at }} / {{ task.finished_at ?? '尚未结束' }}</el-descriptions-item><el-descriptions-item label="原因">{{ reasonLabel(task.code) }} {{ task.message }}</el-descriptions-item></el-descriptions><el-alert v-if="task.state === 'uncertain'" title="结果不确定持续占用并发容量。仅超时不构成人工结束依据。" type="warning" :closable="false" /></template>
@@ -427,6 +459,16 @@ onBeforeUnmount(() => { disposed = true; stopRefresh(); ticket.value = undefined
 <style scoped lang="scss">
 .node-updates { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; min-width: 0; }
 .node-updates > * { min-width: 0; }
+.settings-summary, .scheduler-heading, .blocker-counts { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.settings-summary h3 { margin: 0; }
+.settings-summary span:not(.el-tag), .blocker-info span, .blocker-counts { font-size: 14px; color: var(--el-text-color-regular); }
+.scheduler { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--el-border-color-lighter); }
+.scheduler p { margin: 6px 0 0; }
+.blockers { list-style: none; margin: 12px 0 0; padding: 0; }
+.blockers li { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 20px; padding: 10px 0; border-top: 1px solid var(--el-border-color-lighter); }
+.blockers li:last-child { padding-bottom: 0; }
+.blocker-info { display: grid; gap: 4px; flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
+.blocker-counts { font-variant-numeric: tabular-nums; }
 .overview-heading { display: grid; gap: 8px; margin: 20px 0 16px; }
 .overview-table small { display: block; line-height: 1.6; color: var(--el-text-color-secondary); }
 .binding-node + .binding-node { margin-top: 8px; }

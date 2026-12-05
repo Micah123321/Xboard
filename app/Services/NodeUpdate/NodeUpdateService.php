@@ -260,8 +260,7 @@ class NodeUpdateService
             $i=$this->authenticate($token,$d['installation_id']);
             $i->forceFill(['versions'=>$d['versions'],'installed_sha256'=>$d['installed_sha256'],'runtime'=>$d['runtime'],
                 'capability'=>$d['capability'],'reported_active_attempt'=>$d['active_attempt'],'last_seen_at'=>now('UTC')])->save();
-            if ($s->enabled && $i->policy_enabled && $i->follow_latest && !$i->active_task_id && $d['active_attempt'] === null
-                && !$this->q('batches')->whereIn('state', ['running','paused','canceling'])->exists()) {
+            if ($s->enabled && $i->policy_enabled && $i->follow_latest && !$i->active_task_id && $d['active_attempt'] === null) {
                 $latest = $this->latestRelease($i->runtime['arch']);
                 if ($latest && $this->eligibility($i, $latest, $s, true) === null && !$this->blocksAutomaticRetry($i, $latest)) $this->enqueueLatest($s);
             }
@@ -571,12 +570,43 @@ class NodeUpdateService
     {
         return $this->q('tasks')->where('installation_id', $installation->id)
             ->whereIn('batch_id', $this->q('batches')->where('release_id', $release->id)->select('id'))
-            ->where(function ($q) { $q->whereNotIn('state', ['canceled','succeeded','skipped'])->orWhere(function ($q) { $q->where('state', 'canceled')->where('code', '!=', 'policy_disabled'); }); })->exists();
+            ->where(function ($q) { $q->whereNotIn('state', ['canceled','succeeded','skipped'])->orWhere(function ($q) { $q->where('state', 'canceled')->whereNotIn('code', ['policy_disabled','release_superseded']); }); })->exists();
+    }
+
+    private function supersedeQueuedAutomaticTasks(Record $settings): void
+    {
+        $latestOverall = $this->latestRelease();
+        if (!$latestOverall) return;
+        $latestByArch = [];
+        // Only system-created rollouts follow new releases; an administrator's fixed batch is intentional.
+        foreach ($this->q('batches')->where('created_by', 0)->where('manual', false)->whereIn('state', ['running','paused'])->get() as $batch) {
+            $oldRelease = $this->find('releases', $batch->release_id);
+            if (Protocol::compare($latestOverall->version, $oldRelease->version) <= 0) continue;
+            $queued = $this->q('tasks')->where('batch_id', $batch->id)->where('state', 'queued');
+            $installations = $this->q('installations')->whereIn('id', (clone $queued)->select('installation_id'))->get()->keyBy('id');
+            $changed = false;
+            foreach ($queued->get() as $task) {
+                $installation = $installations->get($task->installation_id);
+                if (!$installation->policy_enabled || !$installation->follow_latest || $installation->revoked_at
+                    || $installation->target_release_id !== $batch->release_id || $installation->policy_revision !== $task->policy_revision) continue;
+                $arch = $installation->runtime['arch'] ?? '';
+                if (!array_key_exists($arch, $latestByArch)) $latestByArch[$arch] = $this->latestRelease($arch);
+                $latest = $latestByArch[$arch];
+                if (!$latest || Protocol::compare($latest->version, $oldRelease->version) <= 0
+                    || !in_array($this->eligibility($installation, $latest, $settings, true), [null, 'already_current'], true)) continue;
+                // Never change an attempt, its lease, or an in-flight installation's policy.
+                $this->finish($task, 'canceled', 'release_superseded', 'Superseded by '.$latest->version);
+                $changed = true;
+            }
+            if ($changed) $this->aggregate($batch);
+        }
     }
 
     private function enqueueLatest(Record $settings): void
     {
-        if (!$settings->enabled || $this->q('batches')->whereIn('state', ['running','paused','canceling'])->exists()) return;
+        if (!$settings->enabled) return;
+        $this->supersedeQueuedAutomaticTasks($settings);
+        if ($this->q('batches')->whereIn('state', ['running','paused','canceling'])->exists()) return;
         $groups = [];
         foreach ($this->q('installations')->whereNull('revoked_at')->where('policy_enabled', true)->where('follow_latest', true)->get() as $installation) {
             if ($installation->active_task_id || $installation->reported_active_attempt !== null
@@ -620,9 +650,23 @@ class NodeUpdateService
             'last_seen_at'=>Protocol::time($installation->last_seen_at)];
     }
 
+    private function schedulerStatus(Record $settings): array
+    {
+        $blockers = [];
+        foreach ($this->q('batches')->whereIn('state', ['running','paused','canceling'])->orderBy('created_at')->orderBy('id')->get() as $batch) {
+            $counts = $this->counts($batch->id);
+            $active = array_sum(array_intersect_key($counts, array_flip(['claimed','downloading','verifying_artifacts','installing','verifying','rolling_back'])));
+            $blockers[] = ['batch_id'=>$batch->id,'release_version'=>$this->find('releases', $batch->release_id)->version,
+                'state'=>$batch->state,'manual'=>$batch->manual || (int) $batch->created_by !== 0,
+                'queued'=>$counts['queued'],'active'=>$active,'uncertain'=>$counts['uncertain'],
+                'reason'=>$counts['uncertain'] > 0 ? 'task_uncertain' : 'batch_'.$batch->state];
+        }
+        return ['state'=>!$settings->enabled ? 'disabled' : ($blockers ? 'blocked' : 'ready'), 'blockers'=>$blockers];
+    }
+
     public function dto(string $type, Record $r): array
     {
-        if ($type==='settings') return ['enabled'=>$r->enabled,'max_concurrency'=>$r->max_concurrency,'revision'=>$r->revision];
+        if ($type==='settings') return ['enabled'=>$r->enabled,'max_concurrency'=>$r->max_concurrency,'revision'=>$r->revision,'scheduler'=>$this->schedulerStatus($r)];
         if ($type==='releases') return ['id'=>$r->id,'version'=>$r->version,'os'=>$r->os,'min_agent_protocol'=>$r->min_agent_protocol,'artifacts'=>$r->artifacts,'published_at'=>Protocol::time($r->published_at),'revoked_at'=>Protocol::time($r->revoked_at)];
         if ($type==='installations') return ['id'=>$r->id,'scope'=>$r->scope,'versions'=>$r->versions,'installed_sha256'=>$r->installed_sha256,'runtime'=>$r->runtime,'capability'=>$r->capability,
             'last_seen_at'=>Protocol::time($r->last_seen_at),'online'=>$r->last_seen_at!==null && $r->last_seen_at->gte(now('UTC')->subSeconds(180)),
