@@ -49,6 +49,7 @@ class NodeInstallServiceTest extends TestCase
         $this->app->instance('db', $this->db->getDatabaseManager());
         Facade::clearResolvedInstances();
         Facade::setFacadeApplication($this->app);
+        self::assertSame(':memory:', $this->db->getConnection()->getConfig('database'));
         $this->db->schema()->create('v2_server', function (Blueprint $t) {
             $t->increments('id');
             $t->string('type');
@@ -213,6 +214,257 @@ class NodeInstallServiceTest extends TestCase
             [['dns_env' => ['bad-key' => 'fake-secret']]], [['dns_env' => ['CF_API_TOKEN' => "fake\nsecret"]]],
             [['dns_env' => ['CF_API_TOKEN' => ['nested']]]], [['dns_env' => 'not-an-object']], [['panel_url' => null]],
         ];
+    }
+
+    public function testSavedSniUsesOnlyTheSelectedProtocolsTlsField(): void
+    {
+        foreach (['vmess', 'vless', 'trojan', 'socks', 'http', 'naive'] as $type) {
+            $node = $this->node($type, [], ['tls' => 1,
+                'tls_settings' => ['server_name' => 'abc123.023467.xyz'],
+                'server_name' => 'legacy-decoy.example.test',
+                'reality_settings' => ['server_name' => 'reality-decoy.example.test']]);
+            $before = $node->getAttributes();
+            $result = $this->generate($node, ['cert_mode' => 'self']);
+            self::assertSame('abc123.023467.xyz', $result['defaults']['cert_domain']);
+            self::assertStringContainsString("'--cert-domain' 'abc123.023467.xyz'", $result['command']);
+            self::assertSame($result, $this->generate($node, ['cert_mode' => 'self']));
+            self::assertSame($before, $node->getAttributes());
+        }
+        foreach (['hysteria', 'tuic', 'anytls'] as $type) {
+            $node = $this->node($type, [], ['tls' => ['server_name' => 'xyz456.xqqqx.com'],
+                'tls_settings' => ['server_name' => 'wrong-storage.example.test']]);
+            $result = $this->generate($node, ['cert_mode' => 'http']);
+            self::assertFalse($result['needs_configuration']);
+            self::assertSame('xyz456.xqqqx.com', $result['defaults']['cert_domain']);
+        }
+        $node = $this->node('tuic', ['cert_mode' => 'self', 'domain' => 'saved.example.test'],
+            ['tls' => ['server_name' => 'sni.example.test']]);
+        self::assertSame('saved.example.test', $this->generate($node)['defaults']['cert_domain']);
+        $override = $this->generate($node, ['cert_domain' => 'explicit.example.test']);
+        self::assertSame('explicit.example.test', $override['defaults']['cert_domain']);
+        self::assertContains('cert_config', $override['fields']);
+    }
+
+    public function testInvalidOrUnrelatedSniStillRequiresDomain(): void
+    {
+        foreach ([null, '', 'bad domain', 'bad_domain.example.test', 'https://tls.example.test', '*.example.test', '192.0.2.1', "bad
+domain"] as $sni) {
+            $result = $this->generate($this->node('tuic', [], ['tls' => ['server_name' => $sni]]), ['cert_mode' => 'http']);
+            self::assertSame('', $result['defaults']['cert_domain']);
+            self::assertSame(['cert_domain'], $result['fields']);
+            self::assertNull($result['command']);
+        }
+        foreach ([['tls' => 1, 'server_name' => 'legacy.example.test'],
+            ['tls' => 1, 'reality_settings' => ['server_name' => 'reality.example.test']]] as $protocol) {
+            self::assertSame(['cert_domain'], $this->generate($this->node('trojan', [], $protocol), ['cert_mode' => 'self'])['fields']);
+        }
+        self::assertSame(['cert_domain'], $this->generate($this->node('anytls', [],
+            ['tls_settings' => ['server_name' => 'wrong-storage.example.test']]), ['cert_mode' => 'self'])['fields']);
+    }
+
+    public function testFixedPanelUrlPrecedenceAndValidation(): void
+    {
+        $this->settings['node_install_panel_url'] = 'https://fixed.example.test/base/';
+        self::assertSame('https://fixed.example.test/base', $this->generate($this->node())['defaults']['panel_url']);
+        self::assertSame('https://explicit.example.test', $this->generate($this->node(),
+            ['panel_url' => 'https://explicit.example.test/'])['defaults']['panel_url']);
+        foreach (['ftp://panel.example.test', 'https://user:pass@panel.example.test',
+            'https://panel.example.test?token=fake', 'https://panel.example.test/#fragment'] as $url) {
+            $this->settings['node_install_panel_url'] = $url;
+            self::assertSame(['panel_url'], $this->generate($this->node())['fields']);
+            self::assertFalse($this->generate($this->node(), ['panel_url' => 'https://explicit.example.test'])['needs_configuration']);
+        }
+        foreach ([null, ''] as $empty) {
+            $this->settings['node_install_panel_url'] = $empty;
+            self::assertSame('https://panel.example.test', $this->generate($this->node())['defaults']['panel_url']);
+        }
+        $this->settings['app_url'] = null;
+        self::assertSame('https://fallback.example.test', $this->generate($this->node())['defaults']['panel_url']);
+    }
+
+    public function testGlobalDnsDefaultsAndCredentialSources(): void
+    {
+        $this->settings['node_install_dns_provider'] = 'cloudflare';
+        $this->settings['node_install_cf_api_token'] = 'fake-global-cf';
+        $node = $this->node('anytls', [], ['tls' => ['server_name' => 'abc123.xqqqx.com']]);
+        $before = $node->getAttributes();
+        $result = $this->generate($node);
+        self::assertFalse($result['needs_configuration']);
+        self::assertSame('dns', $result['defaults']['cert_mode']);
+        self::assertSame('cloudflare', $result['defaults']['dns_provider']);
+        self::assertTrue($result['has_saved_dns_env']);
+        self::assertSame('global', $result['dns_env_source']);
+        self::assertStringContainsString('CF_API_TOKEN=fake-global-cf', $result['command']);
+        self::assertArrayNotHasKey('dns_env', $result['defaults']);
+        self::assertStringNotContainsString('fake-global-cf', json_encode($result['defaults']));
+        self::assertSame($before, $node->getAttributes());
+        self::assertSame('self', $this->generate($node, ['cert_mode' => 'self'])['defaults']['cert_mode']);
+        foreach ([['tls' => 0], ['tls' => 2, 'tls_settings' => ['server_name' => 'stale.example.test'],
+            'reality_settings' => ['server_name' => 'reality.example.test']]] as $protocol) {
+            $plain = $this->generate($this->node('vless', [], $protocol));
+            self::assertSame('none', $plain['defaults']['cert_mode']);
+            self::assertSame('', $plain['defaults']['cert_domain']);
+            self::assertStringNotContainsString('fake-global-cf', $plain['command']);
+            self::assertNull($plain['dns_env_source']);
+        }
+        $this->settings['node_install_dns_provider'] = '';
+        self::assertSame(['cert_mode'], $this->generate($node)['fields']);
+        // Disabling the default provider does not erase reusable credentials for an explicit provider.
+        self::assertSame('global', $this->generate($node, ['cert_mode' => 'dns', 'dns_provider' => 'cloudflare'])['dns_env_source']);
+        $this->settings['node_install_dns_provider'] = 'alidns';
+        $this->settings['node_install_ali_access_key_id'] = 'fake-global-ali-id';
+        $this->settings['node_install_ali_access_key_secret'] = 'fake-global-ali-secret';
+        $ali = $this->generate($node);
+        self::assertFalse($ali['needs_configuration']);
+        self::assertSame('global', $ali['dns_env_source']);
+        self::assertStringContainsString('ALICLOUD_ACCESS_KEY_ID=fake-global-ali-id', $ali['command']);
+        self::assertStringContainsString('ALICLOUD_ACCESS_KEY_SECRET=fake-global-ali-secret', $ali['command']);
+        self::assertStringNotContainsString('fake-global-cf', $ali['command']);
+    }
+
+    public function testNodeCredentialsWinAndGlobalIdentitiesNeverFillPartialCredentials(): void
+    {
+        $this->settings['node_install_dns_provider'] = 'alidns';
+        $this->settings['node_install_cf_api_token'] = 'fake-global-cf';
+        $this->settings['node_install_ali_access_key_id'] = 'fake-global-id';
+        $this->settings['node_install_ali_access_key_secret'] = 'fake-global-secret';
+        $cert = ['cert_mode' => 'dns', 'domain' => 'tls.example.test', 'dns_provider' => 'cf',
+            'dns_env' => ['CF_API_TOKEN' => 'fake-node-cf']];
+        $result = $this->generate($this->node('tuic', $cert));
+        self::assertFalse($result['needs_configuration']);
+        self::assertSame('node', $result['dns_env_source']);
+        self::assertStringContainsString('CF_API_TOKEN=fake-node-cf', $result['command']);
+        self::assertStringNotContainsString('fake-global', $result['command']);
+        $cert['dns_provider'] = 'alidns';
+        $cert['dns_env'] = ['ALICLOUD_ACCESS_KEY_ID' => 'fake-node-id'];
+        $partial = $this->generate($this->node('tuic', $cert));
+        self::assertContains('dns_env', $partial['fields']);
+        self::assertFalse($partial['has_saved_dns_env']);
+        self::assertNull($partial['dns_env_source']);
+        $explicit = $this->generate($this->node('tuic'), ['cert_mode' => 'dns', 'cert_domain' => 'tls.example.test',
+            'dns_provider' => 'alidns', 'dns_env' => ['ALICLOUD_ACCESS_KEY_ID' => 'fake-explicit-id']]);
+        self::assertSame(['dns_env'], $explicit['fields']);
+        self::assertNull($explicit['command']);
+        self::assertNull($explicit['dns_env_source']);
+        $cert['dns_provider'] = 'cloudflare';
+        $cert['dns_env'] = [];
+        unset($this->settings['node_install_cf_api_token']);
+        $different = $this->generate($this->node('tuic', $cert));
+        self::assertContains('dns_env', $different['fields']);
+        self::assertNull($different['command']);
+    }
+
+    public function testInheritedConfigurationRequiresExplicitSaveAndPersistsExactly(): void
+    {
+        $this->settings['node_install_dns_provider'] = 'cloudflare';
+        $this->settings['node_install_cf_api_token'] = 'fake-global-cf';
+        $this->persistNode(['custom_setting' => 'keep'], 'anytls');
+        DB::table('v2_server')->where('id', 17)->update(['protocol_settings' => json_encode([
+            'tls' => ['server_name' => 'abc123.023467.xyz']])]);
+        $before = (array) DB::table('v2_server')->sole();
+        [, $preview] = $this->callInstall([]);
+        self::assertSame(['cert_config'], $preview['data']['fields']);
+        self::assertNull($preview['data']['command']);
+        self::assertSame('global', $preview['data']['dns_env_source']);
+        self::assertSame($before, (array) DB::table('v2_server')->sole());
+        [, $saved] = $this->callInstall(['save_certificate' => true]);
+        self::assertTrue($saved['data']['certificate_saved']);
+        self::assertFalse($saved['data']['needs_configuration']);
+        $cert = Server::findOrFail(17)->cert_config;
+        self::assertSame('dns', $cert['cert_mode']);
+        self::assertSame('abc123.023467.xyz', $cert['domain']);
+        self::assertSame('cloudflare', $cert['dns_provider']);
+        self::assertSame(['CF_API_TOKEN' => 'fake-global-cf'], $cert['dns_env']);
+        self::assertSame('keep', $cert['custom_setting']);
+        $this->settings['node_install_cf_api_token'] = 'fake-rotated-global-cf';
+        [, $later] = $this->callInstall([]);
+        self::assertFalse($later['data']['needs_configuration']);
+        self::assertSame('node', $later['data']['dns_env_source']);
+        self::assertSame($saved['data']['command'], $later['data']['command']);
+        self::assertStringNotContainsString('fake-global', json_encode($later['data']['defaults']));
+    }
+
+    public function testProviderSwitchPersistsOnlyTheSelectedGlobalCredentialGroup(): void
+    {
+        $this->settings['node_install_dns_provider'] = 'cloudflare';
+        $this->settings['node_install_cf_api_token'] = 'fake-global-cf';
+        $this->settings['node_install_ali_access_key_id'] = 'fake-global-ali-id';
+        $this->settings['node_install_ali_access_key_secret'] = 'fake-global-ali-secret';
+        $this->persistNode(['cert_mode' => 'dns', 'domain' => 'saved.example.test', 'dns_provider' => 'cloudflare',
+            'dns_env' => ['CF_API_TOKEN' => 'fake-node-cf']]);
+        $before = (array) DB::table('v2_server')->sole();
+        [, $preview] = $this->callInstall(['options' => ['dns_provider' => 'alidns']]);
+        self::assertSame(['cert_config'], $preview['data']['fields']);
+        self::assertSame('global', $preview['data']['dns_env_source']);
+        self::assertSame($before, (array) DB::table('v2_server')->sole());
+        [, $saved] = $this->callInstall(['save_certificate' => true, 'options' => ['dns_provider' => 'alidns']]);
+        self::assertTrue($saved['data']['certificate_saved']);
+        self::assertSame(['ALICLOUD_ACCESS_KEY_ID' => 'fake-global-ali-id',
+            'ALICLOUD_ACCESS_KEY_SECRET' => 'fake-global-ali-secret'], Server::findOrFail(17)->cert_config['dns_env']);
+        self::assertStringNotContainsString('CF_API_TOKEN', $saved['data']['command']);
+        self::assertSame('saved.example.test', $saved['data']['defaults']['cert_domain']);
+    }
+
+    public function testNoneAndIncompletePanelConfigurationsCannotOverrideInheritedLocalTls(): void
+    {
+        $this->settings['node_install_dns_provider'] = 'cloudflare';
+        $this->settings['node_install_cf_api_token'] = 'fake-global-cf';
+        foreach ([['cert_mode' => 'none'], ['cert_mode' => 'dns', 'domain' => 'tls.example.test', 'dns_provider' => 'cloudflare']] as $cert) {
+            $node = $this->node('tuic', $cert, ['tls' => ['server_name' => 'sni.example.test']]);
+            $before = $node->getAttributes();
+            $result = $this->generate($node, ['cert_mode' => 'dns']);
+            self::assertContains('cert_config', $result['fields']);
+            self::assertNull($result['command']);
+            self::assertSame($before, $node->getAttributes());
+        }
+    }
+
+    public function testHttpSavePersistsSniAndDnsSavePrunesOtherProviderCredentials(): void
+    {
+        $this->persistNode(['cert_mode' => 'http']);
+        DB::table('v2_server')->where('id', 17)->update(['protocol_settings' => json_encode([
+            'tls' => ['server_name' => 'sni.example.test']])]);
+        [, $preview] = $this->callInstall([]);
+        self::assertSame(['cert_config'], $preview['data']['fields']);
+        [, $saved] = $this->callInstall(['save_certificate' => true]);
+        self::assertTrue($saved['data']['certificate_saved']);
+        self::assertSame('sni.example.test', Server::findOrFail(17)->cert_config['domain']);
+        [, $dns] = $this->callInstall(['save_certificate' => true, 'options' => [
+            'cert_mode' => 'dns', 'dns_provider' => 'alidns', 'dns_env' => [
+                'ALICLOUD_ACCESS_KEY_ID' => 'fake-node-id', 'ALICLOUD_ACCESS_KEY_SECRET' => 'fake-node-secret',
+                'CF_API_TOKEN' => 'fake-other-provider-secret',
+            ],
+        ]]);
+        self::assertTrue($dns['data']['certificate_saved']);
+        self::assertStringNotContainsString('CF_API_TOKEN', $dns['data']['command']);
+        self::assertArrayNotHasKey('CF_API_TOKEN', Server::findOrFail(17)->cert_config['dns_env']);
+    }
+
+    public function testNonTlsProtocolsIgnoreStaleTlsFlagsForGlobalDefaults(): void
+    {
+        $this->settings['node_install_dns_provider'] = 'cloudflare';
+        $this->settings['node_install_cf_api_token'] = 'fake-global-cf';
+        foreach (['shadowsocks', 'mieru'] as $type) {
+            $result = $this->generate($this->node($type, [], ['tls' => 1,
+                'tls_settings' => ['server_name' => 'stale.example.test']]));
+            self::assertSame('none', $result['defaults']['cert_mode']);
+            self::assertFalse($result['needs_configuration']);
+            self::assertStringNotContainsString('fake-global-cf', $result['command']);
+        }
+    }
+
+    public function testMalformedGlobalDnsCredentialsAreRejectedWithoutValues(): void
+    {
+        $this->settings['node_install_dns_provider'] = 'cloudflare';
+        $this->settings['node_install_cf_api_token'] = "fake-sensitive
+credential";
+        try {
+            $this->generate($this->node('tuic', [], ['tls' => ['server_name' => 'tls.example.test']]));
+            self::fail('Malformed global credentials must be rejected.');
+        } catch (ApiException $e) {
+            self::assertSame(422, $e->getCode());
+            self::assertStringNotContainsString('fake-sensitive', $e->getMessage());
+        }
     }
 
     public function testPosixQuotingPreservesCompleteArgv(): void

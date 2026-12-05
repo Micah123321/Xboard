@@ -172,6 +172,11 @@ class ConfigController extends Controller
             ],
             'server' => [
                 'server_token' => admin_setting('server_token'),
+                'node_install_panel_url' => admin_setting('node_install_panel_url'),
+                'node_install_dns_provider' => admin_setting('node_install_dns_provider', ''),
+                'node_install_cf_api_token' => admin_setting('node_install_cf_api_token'),
+                'node_install_ali_access_key_id' => admin_setting('node_install_ali_access_key_id'),
+                'node_install_ali_access_key_secret' => admin_setting('node_install_ali_access_key_secret'),
                 'server_pull_interval' => admin_setting('server_pull_interval', 60),
                 'server_push_interval' => admin_setting('server_push_interval', 60),
                 'device_limit_mode' => (int) admin_setting('device_limit_mode', 0),

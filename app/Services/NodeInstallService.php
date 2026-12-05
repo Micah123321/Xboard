@@ -21,23 +21,22 @@ class NodeInstallService
             $node = Server::query()->lockForUpdate()->find($nodeId);
             if (!$node) throw new ApiException('Node not found.', 404);
             $saved = is_array($node->cert_config) ? $node->cert_config : [];
+            $configuration = $this->resolveOptions($node, $request, $options);
+            $defaults = $configuration['defaults'];
             $candidate = $saved;
-            $candidate['cert_mode'] = $options['cert_mode'] ?? $saved['cert_mode'] ?? $saved['mode'] ?? '';
+            $candidate['cert_mode'] = $options['cert_mode']
+                ?? (($saved['cert_mode'] ?? $saved['mode'] ?? '') ?: ($configuration['tls'] ? $defaults['cert_mode'] : ''));
             if (!in_array($candidate['cert_mode'], self::MODES, true)) {
                 throw new ApiException('Select a certificate mode before saving.', 422);
             }
             unset($candidate['mode']);
             foreach (['cert_domain' => 'domain', 'cert_email' => 'email', 'dns_provider' => 'dns_provider',
                 'cert_file' => 'cert_file', 'key_file' => 'key_file'] as $input => $field) {
-                if (array_key_exists($input, $options)) $candidate[$field] = $options[$input];
+                $candidate[$field] = $defaults[$input];
             }
             if ($candidate['cert_mode'] === 'dns') {
-                $provider = $this->dnsProvider($candidate['dns_provider'] ?? '');
-                $previousProvider = $this->dnsProvider($saved['dns_provider'] ?? '');
-                // Provider changes must never inherit another provider's credentials.
-                $existingEnv = $provider === $previousProvider && is_array($saved['dns_env'] ?? null) ? $saved['dns_env'] : [];
-                $candidate['dns_provider'] = $provider;
-                $candidate['dns_env'] = array_replace($existingEnv, $options['dns_env'] ?? []);
+                $candidate['dns_provider'] = $this->dnsProvider($defaults['dns_provider']);
+                $candidate['dns_env'] = $configuration['dns_env'];
             }
             $applicable = match ($candidate['cert_mode']) {
                 'self' => ['domain'],
@@ -55,7 +54,8 @@ class NodeInstallService
             // Validate the exact panel configuration; only the panel URL remains ephemeral.
             $result = $this->installCommand($node, $request, array_intersect_key($options, ['panel_url' => true]));
             if (!is_string($result['command']) || $result['command'] === '' || $result['needs_configuration']) {
-                $result['has_saved_dns_env'] = is_array($saved['dns_env'] ?? null) && count($saved['dns_env']) > 0;
+                $result['has_saved_dns_env'] = $configuration['dns_env_source'] !== null;
+                $result['dns_env_source'] = $configuration['dns_env_source'];
                 return $result;
             }
             if (!$node->save()) throw new ApiException('Certificate configuration was not saved.', 422);
@@ -81,26 +81,10 @@ class NodeInstallService
         $this->validateOptions($options);
         $saved = is_array($node->cert_config) ? $node->cert_config : [];
         $savedMode = $saved['cert_mode'] ?? $saved['mode'] ?? '';
-        $tls = in_array($node->type, ['hysteria', 'tuic', 'anytls'], true)
-            || (int) data_get($node->protocol_settings, 'tls', $node->type === 'trojan' ? 1 : 0) === 1;
-        $defaults = [
-            'panel_url' => admin_setting('app_url') ?: $request->getSchemeAndHttpHost(),
-            'cert_mode' => $savedMode ?: ($tls ? '' : 'none'),
-            'cert_domain' => $saved['domain'] ?? '',
-            'cert_email' => $saved['email'] ?? '',
-            'dns_provider' => $saved['dns_provider'] ?? '',
-            'cert_file' => $saved['cert_file'] ?? '',
-            'key_file' => $saved['key_file'] ?? '',
-        ];
-        foreach ($defaults as $key => $value) {
-            $this->text($value, $key);
-        }
-        $savedDefaults = $defaults;
-        $defaults = array_replace($defaults, array_intersect_key($options, $defaults));
-        $sameProvider = $this->dnsProvider($defaults['dns_provider']) === $this->dnsProvider($savedDefaults['dns_provider']);
-        $dns = $options['dns_env'] ?? ($sameProvider ? ($saved['dns_env'] ?? []) : []);
-        $this->dnsEnv($dns);
-        $defaults['panel_url'] = rtrim($defaults['panel_url'], '/');
+        $configuration = $this->resolveOptions($node, $request, $options);
+        $tls = $configuration['tls'];
+        $defaults = $configuration['defaults'];
+        $dns = $configuration['dns_env'];
         $fields = [];
         $url = parse_url($defaults['panel_url']);
         if (!filter_var($defaults['panel_url'], FILTER_VALIDATE_URL) || !in_array($url['scheme'] ?? '', ['https', 'http'], true)
@@ -137,7 +121,7 @@ class NodeInstallService
         }
         // mi-node dev 2b8747dc: panel cert_config replaces local cert settings.
         // The installer exposes neither file paths nor PEM content arguments.
-        $panelCert = $saved !== [] && $savedMode !== 'none';
+        $panelCert = $saved !== [];
         if (in_array($mode, ['file', 'content'], true) && (!$panelCert || $savedMode !== $mode)) {
             $fields[] = 'cert_config';
         }
@@ -146,17 +130,31 @@ class NodeInstallService
             $fields[] = 'cert_config';
         }
         if ($panelCert) {
-            foreach (array_diff(self::FIELDS, ['panel_url']) as $field) {
-                if ($defaults[$field] !== $savedDefaults[$field]) $fields[] = 'cert_config';
+            // Compare against persisted values, before SNI/global fallbacks fill missing fields.
+            if ($mode !== $savedMode) $fields[] = 'cert_config';
+            $applicable = match ($mode) {
+                'self' => ['cert_domain' => 'domain'],
+                'http' => ['cert_domain' => 'domain', 'cert_email' => 'email'],
+                'dns' => ['cert_domain' => 'domain', 'cert_email' => 'email', 'dns_provider' => 'dns_provider'],
+                'file' => ['cert_file' => 'cert_file', 'key_file' => 'key_file'],
+                default => [],
+            };
+            foreach ($applicable as $input => $field) {
+                $expected = $defaults[$input];
+                $actual = $saved[$field] ?? '';
+                if ($field === 'dns_provider') {
+                    $expected = $this->dnsProvider($expected);
+                    $actual = $this->dnsProvider($actual);
+                }
+                if ($expected !== $actual) $fields[] = 'cert_config';
             }
-            if (array_key_exists('dns_env', $options) && $options['dns_env'] != ($saved['dns_env'] ?? [])) {
-                $fields[] = 'cert_config';
-            }
+            if ($mode === 'dns' && $dns != ($saved['dns_env'] ?? [])) $fields[] = 'cert_config';
         }
         $result = [
             'node_id' => (int) $node->id, 'agent' => 'mi-node', 'command' => null, 'certificate_saved' => false,
             'needs_configuration' => count($fields) > 0, 'fields' => array_values(array_unique($fields)),
-            'defaults' => $defaults, 'has_saved_dns_env' => is_array($saved['dns_env'] ?? null) && count($saved['dns_env']) > 0,
+            'defaults' => $defaults, 'has_saved_dns_env' => $configuration['dns_env_source'] !== null,
+            'dns_env_source' => $configuration['dns_env_source'],
         ];
         if ($fields) return $result;
         $token = admin_setting('server_token');
@@ -175,6 +173,69 @@ class NodeInstallService
         }
         $result['command'] = 'bash <(curl -fsSL '.$this->quote(self::SCRIPT_URL).') '.implode(' ', array_map([$this, 'quote'], $args));
         return $result;
+    }
+
+    private function resolveOptions(Server $node, Request $request, array $options): array
+    {
+        $saved = is_array($node->cert_config) ? $node->cert_config : [];
+        $settings = is_array($node->protocol_settings) ? $node->protocol_settings : [];
+        $objectTls = in_array($node->type, ['hysteria', 'tuic', 'anytls'], true);
+        $tls = $objectTls || (in_array($node->type, ['vmess', 'vless', 'trojan', 'socks', 'http', 'naive'], true)
+            && !is_array($settings['tls'] ?? null)
+            && (int) ($settings['tls'] ?? ($node->type === 'trojan' ? 1 : 0)) === 1);
+        $globalProvider = admin_setting('node_install_dns_provider', '');
+        $this->text($globalProvider, 'dns_provider');
+        $globalProvider = $this->dnsProvider($globalProvider);
+        $mode = $saved['cert_mode'] ?? $saved['mode'] ?? '';
+        $mode = $options['cert_mode'] ?? ($mode ?: ($tls ? ($globalProvider !== '' ? 'dns' : '') : 'none'));
+        $sni = $tls ? data_get($settings, $objectTls ? 'tls.server_name' : 'tls_settings.server_name') : null;
+        // Only reuse the selected protocol's saved SNI; never derive a name from the node host.
+        $domain = is_string($sni) && str_contains($sni, '.') && strlen($sni) <= 253
+            && filter_var($sni, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME)
+            && !filter_var($sni, FILTER_VALIDATE_IP) ? $sni : '';
+        $defaults = [
+            'panel_url' => admin_setting('node_install_panel_url') ?: (admin_setting('app_url') ?: $request->getSchemeAndHttpHost()),
+            'cert_mode' => $mode,
+            'cert_domain' => ($saved['domain'] ?? '') !== '' ? $saved['domain'] : $domain,
+            'cert_email' => $saved['email'] ?? '',
+            'dns_provider' => ($saved['dns_provider'] ?? '') ?: ($mode === 'dns' ? $globalProvider : ''),
+            'cert_file' => $saved['cert_file'] ?? '',
+            'key_file' => $saved['key_file'] ?? '',
+        ];
+        $defaults = array_replace($defaults, array_intersect_key($options, $defaults));
+        foreach ($defaults as $key => $value) $this->text($value, $key);
+        $defaults['panel_url'] = rtrim($defaults['panel_url'], '/');
+        $provider = $this->dnsProvider($defaults['dns_provider']);
+        $sameProvider = $provider === $this->dnsProvider($saved['dns_provider'] ?? '');
+        $nodeEnv = $sameProvider ? ($saved['dns_env'] ?? []) : [];
+        $this->dnsEnv($nodeEnv);
+        $dns = $nodeEnv;
+        $source = $this->hasDnsCredentials($provider, $nodeEnv) ? 'node' : null;
+        if (($options['dns_env'] ?? []) !== []) {
+            // An explicit identity may extend node credentials, but never a global identity.
+            $dns = array_replace($nodeEnv, $options['dns_env']);
+        } elseif ($defaults['cert_mode'] === 'dns' && $nodeEnv === []) {
+            $dns = match ($provider) {
+                'cloudflare' => ['CF_API_TOKEN' => admin_setting('node_install_cf_api_token', '')],
+                'alidns' => [
+                    'ALICLOUD_ACCESS_KEY_ID' => admin_setting('node_install_ali_access_key_id', ''),
+                    'ALICLOUD_ACCESS_KEY_SECRET' => admin_setting('node_install_ali_access_key_secret', ''),
+                ],
+                default => [],
+            };
+            $this->dnsEnv($dns);
+            $source = $this->hasDnsCredentials($provider, $dns) ? 'global' : null;
+        }
+        $this->dnsEnv($dns);
+        $otherProviderKeys = match ($provider) {
+            'cloudflare' => ['ALICLOUD_ACCESS_KEY_ID', 'ALI_ACCESS_KEY_ID', 'ALIYUN_ACCESS_KEY_ID',
+                'ALICLOUD_ACCESS_KEY_SECRET', 'ALI_ACCESS_KEY_SECRET', 'ALIYUN_ACCESS_KEY_SECRET'],
+            'alidns' => ['CLOUDFLARE_DNS_API_TOKEN', 'CF_API_TOKEN', 'CLOUDFLARE_API_TOKEN'],
+            default => [],
+        };
+        $dns = array_diff_key($dns, array_flip($otherProviderKeys));
+        if ($defaults['cert_mode'] !== 'dns') $source = null;
+        return ['defaults' => $defaults, 'dns_env' => $dns, 'dns_env_source' => $source, 'tls' => $tls];
     }
 
     private function validateOptions(array $options): void

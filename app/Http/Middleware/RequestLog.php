@@ -7,7 +7,10 @@ use Closure;
 
 class RequestLog
 {
-    private const SENSITIVE_KEYS = ['password', 'token', 'secret', 'key', 'api_key', 'bridge_token'];
+    private const SENSITIVE_KEYS = [
+        'password', 'token', 'secret', 'key', 'api_key', 'bridge_token',
+        'node_install_cf_api_token', 'node_install_ali_access_key_id', 'node_install_ali_access_key_secret',
+    ];
 
     public function handle($request, Closure $next)
     {
@@ -31,11 +34,12 @@ class RequestLog
                 ? ['status' => $response->getStatusCode()]
                 : collect($request->all())->except(self::SENSITIVE_KEYS)->toArray();
 
+            $sensitiveQuery = array_intersect(array_keys($request->query()), self::SENSITIVE_KEYS) !== [];
             AdminAuditLog::insert([
                 'admin_id' => $admin->id,
                 'action' => $action,
                 'method' => $request->method(),
-                'uri' => ($nodeUpdate || $entrySync) ? $request->path() : $request->getRequestUri(),
+                'uri' => ($nodeUpdate || $entrySync || $sensitiveQuery) ? $request->path() : $request->getRequestUri(),
                 'request_data' => json_encode($data, JSON_UNESCAPED_UNICODE),
                 'ip' => $request->getClientIp(),
                 'created_at' => time(),

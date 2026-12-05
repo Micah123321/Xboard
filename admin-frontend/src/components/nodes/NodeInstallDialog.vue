@@ -115,7 +115,8 @@ async function generate() {
             <ElButton link type="primary" native-type="button" :icon="revealed ? Hide : View" :aria-pressed="revealed" @click="revealed = !revealed">{{ revealed ? '隐藏' : '显示' }}</ElButton>
           </div>
           <textarea id="install-env" v-model="env" class="install-text" :class="{ 'install-masked': !revealed }" rows="3" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="每行一个 KEY=VALUE" />
-          <small v-if="savedDns">已有 DNS 凭据，留空将沿用。</small>
+          <small v-if="savedDns">{{ props.initial.dns_env_source === 'global' ? '已配置全局 DNS 凭据，留空将沿用。' : '已有 DNS 凭据，留空将沿用。' }}</small>
+          <small v-else>可在系统配置 → 节点配置中设置默认 DNS 服务商和凭据。</small>
         </template>
         <template v-if="mode === 'file'">
           <label>证书路径<input v-model="certFile" placeholder="/path/to/fullchain.pem" /></label>

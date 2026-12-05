@@ -48,6 +48,11 @@ class ConfigSave extends FormRequest
         'subscribe_path' => '',
         // server
         'server_token' => 'nullable|min:16',
+        'node_install_panel_url' => ['nullable', 'string', 'max:8192', 'url:http,https', 'regex:~^https?://[^/@?#\s]+(?:/[^?#\s]*)?$~i'],
+        'node_install_dns_provider' => 'nullable|in:cloudflare,alidns',
+        'node_install_cf_api_token' => ['nullable', 'string', 'max:8192', 'regex:/^[^\x00-\x20\x7f]*$/D'],
+        'node_install_ali_access_key_id' => ['nullable', 'string', 'max:8192', 'regex:/^[^\x00-\x20\x7f]*$/D'],
+        'node_install_ali_access_key_secret' => ['nullable', 'string', 'max:8192', 'regex:/^[^\x00-\x20\x7f]*$/D'],
         'server_pull_interval' => 'integer',
         'server_push_interval' => 'integer',
         'device_limit_mode' => 'integer',
